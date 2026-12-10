@@ -19,9 +19,21 @@ module.exports = ({ config }) => {
       "GOOGLE_SERVICES_JSON must point to an existing Firebase configuration file",
     );
   }
+  const {
+    owner: _owner,
+    extra: rawExtra,
+    ios: rawIos,
+    android: rawAndroid,
+    ...restConfig
+  } = config;
+  const { eas: _eas, ...cleanExtra } = rawExtra ?? {};
+  const { associatedDomains: _associatedDomains, ...cleanIos } = rawIos ?? {};
+  const { intentFilters: _intentFilters, ...cleanAndroid } = rawAndroid ?? {};
+
   return {
-    ...config,
-    extra: { ...config.extra, bbMobileVariant: variant },
+    ...restConfig,
+    extra: { ...cleanExtra, bbMobileVariant: variant },
+    ios: cleanIos,
     ...(isDev
       ? {
           name: "bb dev",
@@ -45,14 +57,14 @@ module.exports = ({ config }) => {
         }
       : {}),
     android: {
-      ...config.android,
+      ...cleanAndroid,
       ...(isDev
         ? {
             package: "app.getbb.mobile.dev",
             googleServicesFile: undefined,
             intentFilters: [],
             adaptiveIcon: {
-              ...config.android.adaptiveIcon,
+              ...cleanAndroid.adaptiveIcon,
               foregroundImage: "./assets/android-icon-foreground-dev.png",
             },
           }

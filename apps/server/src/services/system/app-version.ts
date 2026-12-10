@@ -5,6 +5,9 @@ import { isNightlyAppVersion } from "@bb/config/app-update";
 import type { SystemVersionResponse } from "@bb/server-contract";
 import type { ServerLogger, ServerRuntimeConfig } from "../../types.js";
 
+export const BB_ALLOW_UPSTREAM_VERSION_CHECK_ENV =
+  "BB_ALLOW_UPSTREAM_VERSION_CHECK";
+
 const NPM_REGISTRY_PACKAGE_URL = "https://registry.npmjs.org/bb-app";
 const NPM_LATEST_TIMEOUT_MS = 5_000;
 const NPM_LATEST_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -33,6 +36,7 @@ interface CreateAppVersionServiceArgs {
   installKind: AppInstallKind | null;
   sourceCommit: string | null;
   config: Pick<ServerRuntimeConfig, "appVersion" | "isDevelopment">;
+  env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   logger: ServerLogger;
   cacheTtlMs?: number;
@@ -54,6 +58,7 @@ export function createAppVersionService(
   args: CreateAppVersionServiceArgs,
 ): AppVersionService {
   const fetchImpl = args.fetchImpl ?? fetch;
+  const env = args.env ?? process.env;
   const cacheTtlMs = args.cacheTtlMs ?? NPM_LATEST_CACHE_TTL_MS;
   const now = args.now ?? (() => Date.now());
   const logger = args.logger;
@@ -173,7 +178,11 @@ export function createAppVersionService(
         upgradeCommand: `npx bb-app@${distTag}`,
       };
 
-      if (config.isDevelopment || installKind === "source") {
+      if (
+        config.isDevelopment ||
+        installKind === "source" ||
+        env[BB_ALLOW_UPSTREAM_VERSION_CHECK_ENV] !== "1"
+      ) {
         return baseResponse;
       }
 

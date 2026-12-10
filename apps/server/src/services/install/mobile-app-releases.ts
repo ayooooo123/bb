@@ -4,6 +4,9 @@ import {
   type SystemMobileAppReleasesResponse,
 } from "@bb/server-contract";
 
+export const BB_ALLOW_UPSTREAM_MOBILE_RELEASES_ENV =
+  "BB_ALLOW_UPSTREAM_MOBILE_RELEASES";
+
 const releaseSchema = z.object({
   assets: z.array(
     z.object({
@@ -48,10 +51,15 @@ async function readReleases(): Promise<SystemMobileAppReleasesResponse> {
   return { android: { ...manifest, updatedAt: asset.updated_at } };
 }
 
-export function createMobileAppReleaseService() {
+export function createMobileAppReleaseService(
+  env: NodeJS.ProcessEnv = process.env,
+) {
   let pending: Promise<SystemMobileAppReleasesResponse> | null = null;
   let expiresAt = 0;
   return () => {
+    if (env[BB_ALLOW_UPSTREAM_MOBILE_RELEASES_ENV] !== "1") {
+      return Promise.resolve({ android: null });
+    }
     if (!pending || Date.now() >= expiresAt) {
       expiresAt = Date.now() + 5 * 60_000;
       pending = readReleases().catch(() => ({ android: null }));

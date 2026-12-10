@@ -475,6 +475,27 @@ describe("desktop auto-update service", () => {
     expect(updater.checkForUpdatesCalls).toBe(0);
     expect(updater.autoDownload).toBeNull();
   });
+
+  it("disables packaged auto-update by default unless BB_ALLOW_UPSTREAM_AUTO_UPDATE=1 is set", () => {
+    expect(
+      shouldEnableDesktopAutoUpdate({
+        env: {},
+        isPackaged: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldEnableDesktopAutoUpdate({
+        env: { BB_DESKTOP_AUTO_UPDATE: "1" },
+        isPackaged: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldEnableDesktopAutoUpdate({
+        env: { BB_ALLOW_UPSTREAM_AUTO_UPDATE: "1" },
+        isPackaged: true,
+      }),
+    ).toBe(true);
+  });
 });
 
 describe("native installer acceptance", () => {

@@ -200,9 +200,10 @@ export function createPluginCatalogService(deps: {
 }): PluginCatalogService {
   const bundledPlugins =
     deps.bundledPlugins ?? listBundledPluginRegistrations();
-  const curatedManifestUrls = curatedMarketplaceManifestUrls(
-    deps.marketplaceUrl,
-  );
+  const curatedManifestUrls =
+    deps.marketplaceUrl.trim().length > 0
+      ? curatedMarketplaceManifestUrls(deps.marketplaceUrl)
+      : null;
   const fetchMarketplace = deps.fetch ?? publicMarketplaceFetch;
   const stagingDir = join(deps.dataDir, "marketplaces", "staging");
   let stagingReady: Promise<void> | null = null;
@@ -247,6 +248,7 @@ export function createPluginCatalogService(deps: {
   }
 
   function seedCuratedMarketplace(): void {
+    if (curatedManifestUrls === null) return;
     const existing = getPluginMarketplace(
       deps.db,
       CURATED_PLUGIN_MARKETPLACE_NAME,
@@ -631,7 +633,8 @@ export function createPluginCatalogService(deps: {
   ): Promise<string | null> {
     if (
       row.name !== CURATED_PLUGIN_MARKETPLACE_NAME ||
-      row.sourceKind !== "https"
+      row.sourceKind !== "https" ||
+      curatedManifestUrls === null
     ) {
       return null;
     }
@@ -678,6 +681,12 @@ export function createPluginCatalogService(deps: {
       deps.notifyCatalogChanged?.();
       return;
     }
+    if (
+      row.name === CURATED_PLUGIN_MARKETPLACE_NAME &&
+      curatedManifestUrls === null
+    ) {
+      return;
+    }
     let collisionError: string | null = null;
     const source = marketplaceSourceFromRow(row);
     if (source.kind === "git") await prepareMarketplaceStaging();
@@ -698,6 +707,7 @@ export function createPluginCatalogService(deps: {
       ...(deps.warn === undefined ? {} : { warn: deps.warn }),
       ...(row.name === CURATED_PLUGIN_MARKETPLACE_NAME &&
       row.sourceKind === "https" &&
+      curatedManifestUrls !== null &&
       curatedManifestUrls.fallback !== null
         ? { fallbackManifestUrl: curatedManifestUrls.fallback }
         : {}),

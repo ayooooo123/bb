@@ -13,9 +13,26 @@ const asset = {
   state: "uploaded",
   updated_at: "2026-09-29T19:28:00Z",
 };
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
-it("reads metadata only, matches the checksum asset, and caches concurrent requests", async () => {
+it("returns null without outbound requests by default when BB_ALLOW_UPSTREAM_MOBILE_RELEASES is unset", async () => {
+  await withTestHarness(async ({ app }) => {
+    const request = vi.fn(async () => {
+      throw new Error("Unexpected outbound release request");
+    });
+    vi.stubGlobal("fetch", request);
+    const result = await app.request("/api/v1/system/mobile-app-releases");
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ android: null });
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
+it("reads metadata only, matches the checksum asset, and caches concurrent requests when opted in", async () => {
+  vi.stubEnv("BB_ALLOW_UPSTREAM_MOBILE_RELEASES", "1");
   await withTestHarness(async ({ app }) => {
     const request = vi.fn(async (url: string | URL | Request) => {
       if (String(url).endsWith("latest.json")) return Response.json(manifest);
@@ -44,6 +61,7 @@ it("reads metadata only, matches the checksum asset, and caches concurrent reque
 it.each(["unavailable", "mismatch", "invalid"])(
   "omits unverified release details when metadata is %s",
   async (failure) => {
+    vi.stubEnv("BB_ALLOW_UPSTREAM_MOBILE_RELEASES", "1");
     await withTestHarness(async ({ app }) => {
       vi.stubGlobal(
         "fetch",

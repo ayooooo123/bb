@@ -8,6 +8,7 @@ import type {
 import type { BbDesktopInfo } from "@bb/desktop-contract";
 import {
   DESKTOP_AUTO_UPDATE_FEED_CONFIG,
+  isUpstreamDesktopAutoUpdateAllowed,
   type DesktopAutoUpdateFeedConfig,
 } from "./desktop-update-provider.js";
 import {
@@ -114,6 +115,9 @@ function formatCheckedAt(now: () => number): string {
 export function shouldEnableDesktopAutoUpdate(
   args: ShouldEnableDesktopAutoUpdateArgs,
 ): boolean {
+  if (!isUpstreamDesktopAutoUpdateAllowed(args.env)) {
+    return false;
+  }
   return args.isPackaged || args.env.BB_DESKTOP_AUTO_UPDATE === "1";
 }
 
