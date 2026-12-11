@@ -311,6 +311,10 @@ export function dryRunMergeWithWorktree(root, forkSha, upstreamSha) {
     worktreeAdded = true;
 
     const merge = runGitCapture(tmpDir, [
+      "-c",
+      "user.name=sync-upstream-dry-run",
+      "-c",
+      "user.email=sync-upstream-dry-run@example.invalid",
       "merge",
       "--no-commit",
       "--no-ff",
