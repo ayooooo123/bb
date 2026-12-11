@@ -1,0 +1,33 @@
+apply plugin: 'com.android.library'
+
+group = 'expo.modules.bbholepunchp2p'
+version = '0.0.1'
+
+def expoModulesCorePlugin = new File(project(':expo-modules-core').projectDir.absolutePath, 'ExpoModulesCorePlugin.gradle')
+apply from: expoModulesCorePlugin
+applyKotlinExpoModulesCorePlugin()
+useCoreDependencies()
+useExpoPublishing()
+useDefaultAndroidSdkVersions()
+
+android {
+  namespace 'expo.modules.bbholepunchp2p'
+
+  sourceSets {
+    main {
+      assets.srcDirs += ['src/main/generated-assets']
+      jniLibs.srcDirs += ['src/main/generated-jniLibs']
+    }
+  }
+
+  packaging {
+    jniLibs {
+      // React Native already bundles libc++_shared.so; never ship a duplicate from BareKit/addons.
+      excludes += ['**/libc++_shared.so']
+    }
+  }
+}
+
+dependencies {
+  implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+}

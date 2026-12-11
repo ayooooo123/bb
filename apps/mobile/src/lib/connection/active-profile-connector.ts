@@ -4,7 +4,11 @@ import {
   DeviceAccessRevokedError,
   type DirectDeviceAuth,
 } from "../device-auth";
-import type { DirectServerProfile, ServerProfile } from "../profiles/profile";
+import type {
+  DirectServerP2P,
+  DirectServerProfile,
+  ServerProfile,
+} from "../profiles/profile";
 import { refetchQueriesRejectedBeforeSession } from "../query/session-invalidation";
 import type { AppStateLike } from "../realtime/app-state";
 import type {
@@ -35,12 +39,25 @@ export interface ActiveProfileConnector {
   subscribe(listener: () => void): () => void;
 }
 
+export interface P2PTunnelEndpoint {
+  localPort: number;
+  localBaseUrl: string;
+}
+
 export interface CreateActiveProfileConnectorDeps {
   registry: ProfileClientRegistry;
   appState: AppStateLike;
   cookieStore: CookieStoreLike;
   createSessionScheduler: () => SessionScheduler;
   deviceAuthFor: (profile: ServerProfile) => Promise<DirectDeviceAuth | null>;
+  ensureP2PTunnel?: (
+    profile: DirectServerProfile & { p2p: DirectServerP2P },
+  ) => Promise<P2PTunnelEndpoint>;
+  onP2PTunnelUrlChanged?: (
+    profileId: string,
+    serverUrl: string,
+    localPort: number,
+  ) => void;
   now?: () => number;
 }
 
@@ -64,7 +81,7 @@ const AUTH_FAILURE_BREAKER_DETAIL =
 function connectionIdentity(profile: ServerProfile): string {
   return profile.mode === "connect"
     ? `${profile.id}\0${profile.serverUrl}\0${profile.credential}`
-    : `${profile.id}\0${profile.serverUrl}\0${profile.access?.credentialId ?? ""}`;
+    : `${profile.id}\0${profile.serverUrl}\0${profile.access?.credentialId ?? ""}\0${profile.p2p?.serverPublicKey ?? ""}\0${profile.p2p?.localPort ?? ""}`;
 }
 
 async function directAccessAccepted(client: ProfileClient): Promise<boolean> {
@@ -113,6 +130,127 @@ export function createActiveProfileConnector(
       return;
     }
     activateSignedInDirect(profile, client);
+  }
+
+  function activateP2PDirect(
+    profile: DirectServerProfile & { p2p: DirectServerP2P },
+    initialClient: ProfileClient,
+  ): void {
+    const now = deps.now ?? Date.now;
+    let disposed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let inFlight = false;
+    let innerTeardown: (() => void) | null = null;
+
+    const clearRetry = (): void => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const startTunnel = async (): Promise<boolean> => {
+      if (disposed || inFlight) return false;
+      clearRetry();
+      const ensureP2PTunnel = deps.ensureP2PTunnel;
+      if (!ensureP2PTunnel) {
+        setSnapshot({
+          profile,
+          client: initialClient,
+          session: {
+            status: "error",
+            detail: "Holepunch P2P transport is unavailable on this device.",
+            retryAt: now() + DEVICE_BROWSER_SESSION_RETRY_MS,
+          },
+        });
+        return false;
+      }
+      inFlight = true;
+      setSnapshot({
+        profile,
+        client: initialClient,
+        session: { status: "authenticating" },
+      });
+      try {
+        const endpoint = await ensureP2PTunnel(profile);
+        if (disposed) return false;
+        const effectiveProfile: DirectServerProfile & { p2p: DirectServerP2P } =
+          endpoint.localBaseUrl === profile.serverUrl &&
+          profile.p2p.localPort === endpoint.localPort
+            ? profile
+            : {
+                ...profile,
+                serverUrl: endpoint.localBaseUrl,
+                p2p: {
+                  ...profile.p2p,
+                  localPort: endpoint.localPort,
+                },
+              };
+        if (effectiveProfile !== profile) {
+          identity = connectionIdentity(effectiveProfile);
+          deps.onP2PTunnelUrlChanged?.(
+            profile.id,
+            effectiveProfile.serverUrl,
+            endpoint.localPort,
+          );
+        }
+        const effectiveClient =
+          effectiveProfile.serverUrl === initialClient.serverUrl
+            ? initialClient
+            : deps.registry.getClientForProfile(effectiveProfile);
+        appStateSubscription.remove();
+        activateDirect(effectiveProfile, effectiveClient);
+        innerTeardown = teardown;
+        teardown = () => {
+          disposed = true;
+          clearRetry();
+          appStateSubscription.remove();
+          innerTeardown?.();
+          innerTeardown = null;
+        };
+        return true;
+      } catch (error) {
+        if (disposed) return false;
+        const retryAt = now() + DEVICE_BROWSER_SESSION_RETRY_MS;
+        setSnapshot({
+          profile,
+          client: initialClient,
+          session: {
+            status: "error",
+            detail: `Could not open P2P tunnel: ${describeError(error)}`,
+            retryAt,
+          },
+        });
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void startTunnel();
+        }, DEVICE_BROWSER_SESSION_RETRY_MS);
+        return false;
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const appStateSubscription = deps.appState.addEventListener(
+      "change",
+      (state) => {
+        if (state === "active" && !disposed && innerTeardown === null) {
+          void startTunnel();
+        }
+      },
+    );
+
+    renewCurrent = () => startTunnel();
+    teardown = () => {
+      disposed = true;
+      renewCurrent = null;
+      clearRetry();
+      appStateSubscription.remove();
+      innerTeardown?.();
+      innerTeardown = null;
+    };
+
+    void startTunnel();
   }
 
   function activateSignedInDirect(
@@ -412,6 +550,11 @@ export function createActiveProfileConnector(
       const client = deps.registry.getClientForProfile(profile);
       if (profile.mode === "connect") {
         activateConnect(profile, client);
+      } else if (profile.p2p !== undefined) {
+        activateP2PDirect(
+          profile as DirectServerProfile & { p2p: DirectServerP2P },
+          client,
+        );
       } else {
         activateDirect(profile, client);
       }

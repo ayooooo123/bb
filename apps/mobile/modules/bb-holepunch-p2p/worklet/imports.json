@@ -1,0 +1,22 @@
+{
+  "assert": "bare-assert",
+  "buffer": "bare-buffer",
+  "crypto": "bare-crypto",
+  "dgram": "bare-dgram",
+  "dns": "bare-dns",
+  "events": "bare-events",
+  "fs": "bare-fs",
+  "http": "bare-http1",
+  "https": "bare-https",
+  "net": "bare-net",
+  "os": "bare-os",
+  "path": "bare-path",
+  "process": "bare-process",
+  "stream": "bare-stream",
+  "string_decoder": "bare-string-decoder",
+  "timers": "bare-timers",
+  "tty": "bare-tty",
+  "url": "bare-url",
+  "zlib": "bare-zlib",
+  "node:util": "bare-node-util"
+}

@@ -1,0 +1,9 @@
+{
+  "platforms": ["ios", "android"],
+  "ios": {
+    "modules": ["BbHolepunchP2pModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.bbholepunchp2p.BbHolepunchP2pModule"]
+  }
+}

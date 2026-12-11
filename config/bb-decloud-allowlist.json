@@ -183,6 +183,7 @@
     "apps/desktop/test/desktop-update-provider.test.ts",
     "apps/mobile/app.config.js",
     "apps/mobile/app.json",
+    "apps/mobile/src/app-shell/connector.ts",
     "apps/mobile/src/lib/connection/active-profile-connector.ts",
     "apps/mobile/src/lib/profiles/profile.ts",
     "apps/mobile/src/screens/settings/AddServerScreen.tsx",

@@ -13,10 +13,18 @@ export const directServerAccessSchema = z
   .object({ credentialId: z.string().min(1) })
   .strict();
 
+export const directServerP2PSchema = z
+  .object({
+    serverPublicKey: z.string().regex(/^[A-Za-z0-9_-]{43}$/u),
+    localPort: z.number().int().min(1024).max(65_535).optional(),
+  })
+  .strict();
+
 const directServerProfileSchema = profileBaseSchema
   .extend({
     mode: z.literal("direct"),
     access: directServerAccessSchema.nullable(),
+    p2p: directServerP2PSchema.optional(),
   })
   .strict();
 
@@ -34,6 +42,7 @@ export const serverProfileSchema = z.discriminatedUnion("mode", [
 ]);
 
 export type DirectServerAccess = z.infer<typeof directServerAccessSchema>;
+export type DirectServerP2P = z.infer<typeof directServerP2PSchema>;
 export type DirectServerProfile = z.infer<typeof directServerProfileSchema>;
 export type ConnectServerProfile = z.infer<typeof connectServerProfileSchema>;
 export type ServerProfile = z.infer<typeof serverProfileSchema>;
@@ -43,5 +52,5 @@ export type NewServerProfile =
 
 export type ServerProfilePatch = Partial<
   Pick<ConnectServerProfile, "label" | "serverUrl" | "handle" | "credential"> &
-    Pick<DirectServerProfile, "access">
+    Pick<DirectServerProfile, "access" | "p2p">
 >;
