@@ -389,15 +389,6 @@ export function dryRunMergeWithWorktree(root, forkSha, upstreamSha) {
       }
     }
 
-    if (worktreeAdded) {
-      const pruneRes = runGitCapture(root, ["worktree", "prune"]);
-      if (pruneRes.status !== 0) {
-        cleanupErrors.push(
-          `git worktree prune failed (exit ${pruneRes.status}): ${(pruneRes.stderr || pruneRes.stdout).trim()}`,
-        );
-      }
-    }
-
     if (cleanupErrors.length > 0) {
       const cleanupMsg = `Temporary dry-run worktree cleanup failed: ${cleanupErrors.join("; ")}`;
       if (primaryError !== null) {
@@ -482,6 +473,8 @@ function resolveUpstreamSha(root, options, mode) {
   const branch = validateBranchName(options.upstreamBranch, "upstream branch");
   const upstreamRef = `${remote}/${branch}`;
 
+  ensureRemoteConfigured(root, remote);
+
   if (options.noFetch) {
     const sha = resolveCommitOidStrict(
       root,
@@ -490,8 +483,6 @@ function resolveUpstreamSha(root, options, mode) {
     );
     return { upstreamRef, upstreamSha: sha };
   }
-
-  ensureRemoteConfigured(root, remote);
 
   if (mode === "check") {
     runGitStrict(root, [
@@ -857,13 +848,64 @@ export function applyUpstreamSync(root, options = {}) {
   }
 
   const status = computeStatus(root, resolvedOptions, "apply");
-  const mainPlan = inspectLocalMainPlan(
-    root,
-    resolvedOptions.mainBranch,
-    status.upstreamSha,
-  );
+  const mainPlan =
+    resolvedOptions.upstreamBranch === DEFAULT_UPSTREAM_BRANCH
+      ? inspectLocalMainPlan(
+          root,
+          resolvedOptions.mainBranch,
+          status.upstreamSha,
+        )
+      : {
+          action: "skipped-non-main-upstream",
+          mainRef: `refs/heads/${resolvedOptions.mainBranch}`,
+          previousSha: tryResolveCommitOid(
+            root,
+            `refs/heads/${resolvedOptions.mainBranch}`,
+          ),
+          nextSha: null,
+          worktree: null,
+        };
 
   if (status.behind === 0) {
+    const wouldAdvanceMain =
+      mainPlan.action === "fast-forward-ref" ||
+      mainPlan.action === "fast-forward-checked-out";
+    if (!wouldAdvanceMain) {
+      return {
+        ...status,
+        applied: false,
+        rolledBack: false,
+        syncBranch: null,
+        mainFastForward: applyLocalMainPlan(root, mainPlan),
+        gates: [],
+        gatesPassed: true,
+      };
+    }
+
+    const gates = [
+      runVerificationGate(root, "scripts/check-decloud.mjs", [
+        "--check-patch-surface",
+        "--base",
+        status.upstreamSha,
+      ]),
+      runVerificationGate(root, "scripts/check-repo-rules.mjs", []),
+    ];
+    if (gates.some((gate) => gate.status !== 0)) {
+      return {
+        ...status,
+        applied: false,
+        rolledBack: false,
+        syncBranch: null,
+        mainFastForward: {
+          action: "skipped-gate-failed",
+          previousSha: mainPlan.previousSha,
+          nextSha: mainPlan.previousSha,
+        },
+        gates,
+        gatesPassed: false,
+      };
+    }
+
     const mainResult = applyLocalMainPlan(root, mainPlan);
     return {
       ...status,
@@ -871,7 +913,7 @@ export function applyUpstreamSync(root, options = {}) {
       rolledBack: false,
       syncBranch: null,
       mainFastForward: mainResult,
-      gates: [],
+      gates,
       gatesPassed: true,
     };
   }
@@ -891,19 +933,69 @@ export function applyUpstreamSync(root, options = {}) {
   }
 
   const previousCheckout = getCurrentCheckoutTarget(root);
-  runGitStrict(root, ["checkout", "-b", syncBranch, status.forkSha]);
+  let gates = [];
+  let mergeCommitSha = null;
+  let alreadyRolledBack = false;
 
-  const mergeResult = runGitCapture(root, [
-    "merge",
-    "--no-ff",
-    "--no-edit",
-    "-m",
-    `chore(sync): merge ${status.upstreamRef} (${status.upstreamShortSha})`,
-    status.upstreamSha,
-  ]);
-  const unmerged = runGitStrict(root, ["ls-files", "--unmerged"]).trim();
-  if (mergeResult.status !== 0 || unmerged.length > 0) {
-    const detail = (mergeResult.stderr || mergeResult.stdout).trim();
+  try {
+    runGitStrict(root, ["checkout", "-b", syncBranch, status.forkSha]);
+
+    const mergeResult = runGitCapture(root, [
+      "merge",
+      "--no-ff",
+      "--no-edit",
+      "-m",
+      `chore(sync): merge ${status.upstreamRef} (${status.upstreamShortSha})`,
+      status.upstreamSha,
+    ]);
+    if (mergeResult.error) {
+      throw mergeResult.error;
+    }
+    const unmerged = runGitStrict(root, ["ls-files", "--unmerged"]).trim();
+    if (mergeResult.status !== 0 || unmerged.length > 0) {
+      const detail = (mergeResult.stderr || mergeResult.stdout).trim();
+      throw new Error(
+        `Merge failed with unresolved conflicts${detail ? `: ${detail}` : ""}`,
+      );
+    }
+
+    gates = [
+      runVerificationGate(root, "scripts/check-decloud.mjs", [
+        "--check-patch-surface",
+        "--base",
+        status.upstreamSha,
+      ]),
+      runVerificationGate(root, "scripts/check-repo-rules.mjs", []),
+    ];
+
+    if (gates.some((gate) => gate.status !== 0)) {
+      alreadyRolledBack = true;
+      rollbackSyncBranch(root, previousCheckout, syncBranch);
+      return {
+        ...status,
+        applied: false,
+        rolledBack: true,
+        syncBranch: null,
+        attemptedSyncBranch: syncBranch,
+        mainFastForward: {
+          action: "skipped-rolled-back",
+          previousSha: mainPlan.previousSha,
+          nextSha: mainPlan.previousSha,
+        },
+        gates,
+        gatesPassed: false,
+      };
+    }
+
+    mergeCommitSha = resolveCommitOidStrict(root, "HEAD", "merge commit");
+  } catch (mutationError) {
+    if (alreadyRolledBack) {
+      throw mutationError;
+    }
+    const baseMsg =
+      mutationError instanceof Error
+        ? mutationError.message
+        : String(mutationError);
     try {
       rollbackSyncBranch(root, previousCheckout, syncBranch);
     } catch (rollbackError) {
@@ -911,41 +1003,9 @@ export function applyUpstreamSync(root, options = {}) {
         rollbackError instanceof Error
           ? rollbackError.message
           : String(rollbackError);
-      throw new Error(
-        `Merge failed with unresolved conflicts${detail ? `: ${detail}` : ""}; ${rbMsg}`,
-      );
+      throw new Error(`${baseMsg}; ${rbMsg}`);
     }
-    throw new Error(
-      `Merge failed with unresolved conflicts and was rolled back cleanly${detail ? `: ${detail}` : ""}`,
-    );
-  }
-
-  const gates = [
-    runVerificationGate(root, "scripts/check-decloud.mjs", [
-      "--check-patch-surface",
-      "--base",
-      status.upstreamSha,
-    ]),
-    runVerificationGate(root, "scripts/check-repo-rules.mjs", []),
-  ];
-
-  const failedGates = gates.filter((gate) => gate.status !== 0);
-  if (failedGates.length > 0) {
-    rollbackSyncBranch(root, previousCheckout, syncBranch);
-    return {
-      ...status,
-      applied: false,
-      rolledBack: true,
-      syncBranch: null,
-      attemptedSyncBranch: syncBranch,
-      mainFastForward: {
-        action: "skipped-rolled-back",
-        previousSha: mainPlan.previousSha,
-        nextSha: mainPlan.previousSha,
-      },
-      gates,
-      gatesPassed: false,
-    };
+    throw new Error(`${baseMsg} (rolled back cleanly)`);
   }
 
   const mainResult = applyLocalMainPlan(root, mainPlan);
@@ -954,7 +1014,7 @@ export function applyUpstreamSync(root, options = {}) {
     applied: true,
     rolledBack: false,
     syncBranch,
-    mergeCommitSha: resolveCommitOidStrict(root, "HEAD", "merge commit"),
+    mergeCommitSha,
     mainFastForward: mainResult,
     gates,
     gatesPassed: true,

@@ -33,14 +33,28 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch upstream main and PR base refs
+      - name: Fetch upstream main and pinned event base commit
+        id: bases
         env:
-          PR_BASE_REF: ${{ github.base_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           git fetch --no-tags https://github.com/get-bb/bb.git refs/heads/main:refs/remotes/upstream/main
-          if [ -n "$PR_BASE_REF" ]; then
-            git fetch --no-tags origin "refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}"
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          REPO_RULES_BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            git fetch --no-tags origin "$PR_BASE_SHA" || true
+            REPO_RULES_BASE="$(git rev-parse --verify "${PR_BASE_SHA}^{commit}")"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ]; then
+            git fetch --no-tags origin "$PUSH_BEFORE_SHA" || true
+            REPO_RULES_BASE="$(git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}")"
+          elif git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+            REPO_RULES_BASE="$(git rev-parse --verify "HEAD~1^{commit}")"
+          else
+            REPO_RULES_BASE="$(git rev-parse --verify "refs/remotes/upstream/main^{commit}")"
           fi
+          echo "repo_rules_base=${REPO_RULES_BASE}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node and pnpm
         uses: ./.github/actions/setup-workspace-tools
@@ -51,15 +65,8 @@ jobs:
       - name: Check decloud invariants and patch surface against upstream/main
         run: node scripts/check-decloud.mjs --check-patch-surface --base refs/remotes/upstream/main
 
-      - name: Check repository rules against PR event base
-        env:
-          PR_BASE_REF: ${{ github.base_ref }}
-        run: |
-          if [ -n "$PR_BASE_REF" ]; then
-            node scripts/check-repo-rules.mjs --base "origin/${PR_BASE_REF}"
-          else
-            node scripts/check-repo-rules.mjs --base refs/remotes/upstream/main
-          fi
+      - name: Check repository rules against pinned event base SHA
+        run: node scripts/check-repo-rules.mjs --base "${{ steps.bases.outputs.repo_rules_base }}"
 
       - name: Run upstream sync unit tests
         run: node --test scripts/sync-upstream.test.mjs
@@ -93,6 +100,7 @@ jobs:
           ];
 
           const violations = [];
+          const flaggedPaths = new Set();
 
           const changedPathsRaw = execFileSync(
             "git",
@@ -104,6 +112,7 @@ jobs:
             const normalizedPath = `/${relPath}`;
             for (const rule of forbiddenRules) {
               if (rule.regex.test(normalizedPath)) {
+                flaggedPaths.add(relPath);
                 violations.push(`<redacted-path> (path) [${rule.id}]`);
               }
             }
@@ -117,10 +126,22 @@ jobs:
 
           let currentFile = "";
           let currentLine = 0;
+          let inHunk = false;
           for (const line of diff.split("\n")) {
-            if (line.startsWith("+++ b/")) {
-              currentFile = line.slice("+++ b/".length);
+            if (line.startsWith("diff --git ")) {
+              currentFile = "";
               currentLine = 0;
+              inHunk = false;
+              continue;
+            }
+            if (!inHunk) {
+              if (line.startsWith("+++ b/")) {
+                currentFile = line.slice("+++ b/".length);
+              } else if (line.startsWith("@@ ")) {
+                const hunkMatch = line.match(/\+(\d+)(?:,\d+)?\s+@@/u);
+                currentLine = hunkMatch ? Number.parseInt(hunkMatch[1], 10) : 0;
+                inHunk = true;
+              }
               continue;
             }
             if (line.startsWith("@@ ")) {
@@ -128,13 +149,16 @@ jobs:
               currentLine = hunkMatch ? Number.parseInt(hunkMatch[1], 10) : 0;
               continue;
             }
-            if (!line.startsWith("+") || line.startsWith("+++")) {
+            if (!line.startsWith("+")) {
               continue;
             }
             const addedText = line.slice(1);
+            const displayFile = flaggedPaths.has(currentFile)
+              ? "<redacted-path>"
+              : currentFile;
             for (const rule of forbiddenRules) {
               if (rule.regex.test(addedText)) {
-                violations.push(`${currentFile}:${currentLine} [${rule.id}]`);
+                violations.push(`${displayFile}:${currentLine} [${rule.id}]`);
               }
             }
             currentLine += 1;

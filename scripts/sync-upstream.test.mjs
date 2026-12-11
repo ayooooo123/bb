@@ -554,6 +554,140 @@ describe("sync-upstream.mjs", () => {
     }
   });
 
+  it("fails closed on --no-fetch when the specified remote is missing even with a stale tracking ref", () => {
+    const fixture = createFixtureRepo({ upstreamAddsCleanCommit: false });
+    try {
+      const headSha = git(fixture.forkWork, ["rev-parse", "refs/heads/main"]);
+      git(fixture.forkWork, ["update-ref", "refs/remotes/ghost/main", headSha]);
+
+      const checkRun = runSyncCli(fixture.forkWork, [
+        "--check",
+        "--no-fetch",
+        "--upstream-remote",
+        "ghost",
+      ]);
+      assert.equal(checkRun.status, 1);
+      assert.match(checkRun.stderr, /Git remote "ghost" is not configured/u);
+
+      const applyRun = runSyncCli(fixture.forkWork, [
+        "--apply",
+        "--no-fetch",
+        "--upstream-remote",
+        "ghost",
+      ]);
+      assert.equal(applyRun.status, 1);
+      assert.match(applyRun.stderr, /Git remote "ghost" is not configured/u);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("does not advance local main when syncing a non-main upstream branch", () => {
+    const fixture = createFixtureRepo({ upstreamAddsCleanCommit: false });
+    try {
+      const mainBefore = git(fixture.forkWork, [
+        "rev-parse",
+        "refs/heads/main",
+      ]);
+      git(fixture.upstreamWork, ["checkout", "-b", "release/next"]);
+      writeFileSync(
+        path.join(fixture.upstreamWork, "release-only.txt"),
+        "next\n",
+        "utf8",
+      );
+      git(fixture.upstreamWork, ["add", "release-only.txt"]);
+      git(fixture.upstreamWork, ["commit", "-m", "upstream release branch"]);
+      git(fixture.upstreamWork, ["push", "-u", "origin", "release/next"]);
+
+      const run = runSyncCli(fixture.forkWork, [
+        "--apply",
+        "--upstream-branch",
+        "release/next",
+        "--json",
+      ]);
+      assert.equal(run.status, 0, run.stderr);
+      const report = JSON.parse(run.stdout);
+      assert.equal(report.applied, true);
+      assert.equal(report.gatesPassed, true);
+      assert.equal(report.mainFastForward.action, "skipped-non-main-upstream");
+      assert.equal(
+        git(fixture.forkWork, ["rev-parse", "refs/heads/main"]),
+        mainBefore,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("rolls back cleanly when a mid-mutation merge failure occurs after branch checkout", () => {
+    const fixture = createFixtureRepo({ upstreamAddsCleanCommit: true });
+    try {
+      const branchBefore = git(fixture.forkWork, ["branch", "--show-current"]);
+      const headBefore = git(fixture.forkWork, ["rev-parse", "HEAD"]);
+      const mainBefore = git(fixture.forkWork, [
+        "rev-parse",
+        "refs/heads/main",
+      ]);
+      git(fixture.forkWork, ["config", "commit.gpgsign", "true"]);
+      git(fixture.forkWork, [
+        "config",
+        "gpg.program",
+        "/nonexistent-gpg-binary-for-rollback-test",
+      ]);
+
+      const run = runSyncCli(fixture.forkWork, ["--apply"]);
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /rolled back cleanly/u);
+      assert.equal(
+        git(fixture.forkWork, ["branch", "--show-current"]),
+        branchBefore,
+      );
+      assert.equal(git(fixture.forkWork, ["rev-parse", "HEAD"]), headBefore);
+      assert.equal(
+        git(fixture.forkWork, ["rev-parse", "refs/heads/main"]),
+        mainBefore,
+      );
+      assert.equal(git(fixture.forkWork, ["branch", "--list", "sync/*"]), "");
+      assert.equal(git(fixture.forkWork, ["status", "--porcelain=v1"]), "");
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("does not advance local main when behind is 0 and a mandatory gate fails", () => {
+    const fixture = createFixtureRepo({
+      upstreamAddsCleanCommit: true,
+      decloudGateExitCode: 1,
+    });
+    try {
+      const mainBefore = git(fixture.forkWork, [
+        "rev-parse",
+        "refs/heads/main",
+      ]);
+      git(fixture.forkWork, ["fetch", "upstream", "main"]);
+      git(fixture.forkWork, [
+        "merge",
+        "--no-ff",
+        "-m",
+        "already merged",
+        "upstream/main",
+      ]);
+
+      const run = runSyncCli(fixture.forkWork, ["--apply", "--json"]);
+      assert.equal(run.status, 1);
+      const report = JSON.parse(run.stdout);
+      assert.equal(report.behind, 0);
+      assert.equal(report.gatesPassed, false);
+      assert.equal(report.mainFastForward.action, "skipped-gate-failed");
+      assert.equal(
+        git(fixture.forkWork, ["rev-parse", "refs/heads/main"]),
+        mainBefore,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
   it("parses modern merge-tree --write-tree NUL-delimited conflict output", () => {
     const writeTreeRaw = "abc123\0apps/server/src/server.ts\0package.json\0\0";
     assert.deepEqual(parseWriteTreeConflicts(writeTreeRaw), [
