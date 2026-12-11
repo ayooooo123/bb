@@ -1,0 +1,363 @@
+name: Holepunch P2P Fork Gate
+
+on:
+  push:
+    branches:
+      - feat/holepunch-p2p-decloud
+      - "feat/phase*"
+      - "sync/*"
+  pull_request:
+    branches:
+      - feat/holepunch-p2p-decloud
+      - "feat/phase*"
+      - "sync/*"
+
+env:
+  PRIMARY_NODE_VERSION: "22.x"
+  PNPM_VERSION: "12.26.0"
+
+concurrency:
+  group: holepunch-p2p-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-and-hygiene:
+    name: Static, Decloud, Privacy, and Format Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream main and pinned event base commit
+        id: bases
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          git fetch --no-tags https://github.com/get-bb/bb.git refs/heads/main:refs/remotes/upstream/main
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          REPO_RULES_BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            git fetch --no-tags origin "$PR_BASE_SHA" || true
+            REPO_RULES_BASE="$(git rev-parse --verify "${PR_BASE_SHA}^{commit}")"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ]; then
+            git fetch --no-tags origin "$PUSH_BEFORE_SHA" || true
+            REPO_RULES_BASE="$(git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}")"
+          elif git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+            REPO_RULES_BASE="$(git rev-parse --verify "HEAD~1^{commit}")"
+          else
+            REPO_RULES_BASE="$(git rev-parse --verify "refs/remotes/upstream/main^{commit}")"
+          fi
+          echo "repo_rules_base=${REPO_RULES_BASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node and pnpm
+        uses: ./.github/actions/setup-workspace-tools
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      - name: Check decloud invariants and patch surface against upstream/main
+        run: node scripts/check-decloud.mjs --check-patch-surface --base refs/remotes/upstream/main
+
+      - name: Check repository rules against pinned event base SHA
+        run: node scripts/check-repo-rules.mjs --base "${{ steps.bases.outputs.repo_rules_base }}"
+
+      - name: Run upstream sync unit tests
+        run: node --test scripts/sync-upstream.test.mjs
+
+      - name: Scan all fork-changed paths and added lines for personal paths and LAN IPs
+        run: |
+          node --input-type=module <<'EOF'
+          import { execFileSync } from "node:child_process";
+
+          const mergeBase = execFileSync(
+            "git",
+            ["merge-base", "refs/remotes/upstream/main", "HEAD"],
+            { encoding: "utf8" },
+          ).trim();
+
+          const forbiddenRules = [
+            { id: "macos-home-path", regex: /\/Users\/[A-Za-z0-9._-]+/u },
+            { id: "linux-home-path", regex: /\/home\/[A-Za-z0-9._-]+/u },
+            {
+              id: "rfc1918-class-a",
+              regex: /\b10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u,
+            },
+            {
+              id: "rfc1918-class-c",
+              regex: /\b192\.168\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u,
+            },
+            {
+              id: "rfc1918-class-b",
+              regex: /\b172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u,
+            },
+          ];
+
+          const violations = [];
+          const flaggedPaths = new Set();
+
+          const changedPathsRaw = execFileSync(
+            "git",
+            ["diff", "--no-renames", "--name-only", "--diff-filter=ACMR", "-z", mergeBase, "HEAD"],
+            { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+          );
+          for (const relPath of changedPathsRaw.split("\0")) {
+            if (!relPath) continue;
+            const normalizedPath = `/${relPath}`;
+            for (const rule of forbiddenRules) {
+              if (rule.regex.test(normalizedPath)) {
+                flaggedPaths.add(relPath);
+                violations.push(`<redacted-path> (path) [${rule.id}]`);
+              }
+            }
+          }
+
+          const diff = execFileSync(
+            "git",
+            ["diff", "--no-renames", "-U0", mergeBase, "HEAD"],
+            { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+          );
+
+          let currentFile = "";
+          let currentLine = 0;
+          let inHunk = false;
+          for (const line of diff.split("\n")) {
+            if (line.startsWith("diff --git ")) {
+              currentFile = "";
+              currentLine = 0;
+              inHunk = false;
+              continue;
+            }
+            if (!inHunk) {
+              if (line.startsWith("+++ b/")) {
+                currentFile = line.slice("+++ b/".length);
+              } else if (line.startsWith("@@ ")) {
+                const hunkMatch = line.match(/\+(\d+)(?:,\d+)?\s+@@/u);
+                currentLine = hunkMatch ? Number.parseInt(hunkMatch[1], 10) : 0;
+                inHunk = true;
+              }
+              continue;
+            }
+            if (line.startsWith("@@ ")) {
+              const hunkMatch = line.match(/\+(\d+)(?:,\d+)?\s+@@/u);
+              currentLine = hunkMatch ? Number.parseInt(hunkMatch[1], 10) : 0;
+              continue;
+            }
+            if (!line.startsWith("+")) {
+              continue;
+            }
+            const addedText = line.slice(1);
+            const displayFile = flaggedPaths.has(currentFile)
+              ? "<redacted-path>"
+              : currentFile;
+            for (const rule of forbiddenRules) {
+              if (rule.regex.test(addedText)) {
+                violations.push(`${displayFile}:${currentLine} [${rule.id}]`);
+              }
+            }
+            currentLine += 1;
+          }
+
+          if (violations.length > 0) {
+            console.error(
+              `Privacy hygiene check FAILED (${violations.length} redacted violation(s)):`,
+            );
+            for (const violation of violations) {
+              console.error(`  - ${violation}`);
+            }
+            process.exit(1);
+          }
+          console.log("Privacy hygiene scan OK (all changed paths and added lines clean).");
+          EOF
+
+      - name: Set up workspace dependencies
+        uses: ./.github/actions/setup-workspace
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+          cache-prefix: holepunch-static
+
+      - name: Check formatting on fork-changed files
+        run: |
+          mapfile -d '' files < <(
+            git diff --no-renames --name-only --diff-filter=ACMR -z "$(git merge-base refs/remotes/upstream/main HEAD)" HEAD \
+              -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs' '*.json' '*.css' '*.md' '*.yml' '*.yaml'
+          )
+          if [ "${#files[@]}" -gt 0 ]; then
+            pnpm exec oxfmt --check "${files[@]}"
+          fi
+
+      - name: Lint fork scripts
+        run: pnpm exec oxlint scripts/check-decloud.mjs scripts/sync-upstream.mjs scripts/sync-upstream.test.mjs
+
+  lint-typecheck-and-tests:
+    name: Typecheck, Lint, Real-Peer E2E, and Plugin Smoke
+    needs: static-and-hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+
+      - name: Set up workspace dependencies
+        uses: ./.github/actions/setup-workspace
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+          cache-prefix: holepunch-tests
+
+      - name: Lint and typecheck fork packages
+        run: |
+          pnpm exec turbo run lint typecheck \
+            --filter=@bb/config \
+            --filter=@bb/holepunch-p2p \
+            --filter=bb-plugin-bb--holepunch-p2p \
+            --filter=@bb/plugin-build \
+            --filter=@bb/server \
+            --filter=@bb/mobile
+
+      - name: Run @bb/holepunch-p2p unit, 4-pillar local-DHT E2E, and worklet-interop suites
+        run: pnpm exec turbo run test --filter=@bb/holepunch-p2p
+
+      - name: Run bb-plugin-bb--holepunch-p2p test suite
+        run: pnpm exec turbo run test --filter=bb-plugin-bb--holepunch-p2p
+
+      - name: Run @bb/plugin-build test suite
+        run: pnpm exec turbo run test --filter=@bb/plugin-build
+
+      - name: Run @bb/mobile P2P and direct pairing suites
+        run: |
+          pnpm exec turbo run test --filter=@bb/mobile -- \
+            src/lib/p2p \
+            src/lib/profiles/direct-pairing.test.ts
+
+      - name: Run @bb/server decloud, P2P ingress, and builtin-registry suites
+        run: |
+          pnpm exec turbo run test --filter=@bb/server -- \
+            test/decloud \
+            test/services/plugins/builtin-registry.test.ts \
+            test/app/mobile-app-releases.test.ts \
+            test/system/app-version.test.ts
+
+      - name: Run bb-plugin-push-notifications decloud guard suite
+        run: pnpm exec turbo run test --filter=bb-plugin-push-notifications
+
+      - name: Prepare bundled holepunch-p2p plugin runtime
+        run: pnpm exec turbo run prepare:bundled --filter=bb-plugin-bb--holepunch-p2p
+
+      - name: Smoke test packaged plugin runtime from isolated /tmp directory
+        run: |
+          smoke_dir=$(mktemp -d /tmp/bb-p2p-runtime-smoke-XXXXXX)
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp -R plugins/holepunch-p2p/.bundled-runtime/. "$smoke_dir/"
+          node --input-type=module - "$smoke_dir" <<'EOF'
+          import assert from "node:assert/strict";
+          import { existsSync, realpathSync } from "node:fs";
+          import { createRequire } from "node:module";
+          import path from "node:path";
+
+          const smokeDir = realpathSync(process.argv[2]);
+          for (const rel of [
+            "package.json",
+            "dist/server.js",
+            "dist/app.js",
+            "dist/node_modules/hyperdht/package.json",
+            "dist/node_modules/udx-native/package.json",
+            "dist/node_modules/sodium-native/package.json",
+          ]) {
+            assert.ok(
+              existsSync(path.join(smokeDir, rel)),
+              `Missing required packaged runtime artifact: ${rel}`,
+            );
+          }
+
+          const isolatedRequire = createRequire(path.join(smokeDir, "dist/server.js"));
+          const resolvedHyperdht = realpathSync(isolatedRequire.resolve("hyperdht"));
+          assert.ok(
+            resolvedHyperdht.startsWith(smokeDir + path.sep),
+            `Expected hyperdht to resolve inside ${smokeDir}, got ${resolvedHyperdht}`,
+          );
+
+          const HyperDHT = isolatedRequire("hyperdht");
+          const dht = new HyperDHT({
+            ephemeral: true,
+            host: "127.0.0.1",
+            port: 0,
+            bootstrap: [],
+          });
+          dht.on?.("error", () => {});
+          try {
+            await dht.ready();
+            const addr = dht.address();
+            assert.ok(addr && typeof addr.port === "number" && addr.port > 0, "Expected valid UDP port");
+            const server = dht.createServer();
+            await server.listen();
+            await server.close();
+            console.log(`Packaged plugin isolated HyperDHT smoke OK (port=${addr.port}, resolved=${resolvedHyperdht}).`);
+          } finally {
+            await dht.destroy();
+          }
+          EOF
+
+  worklet-pack-verify:
+    name: BareKit Worklet Pack Verification
+    needs: static-and-hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Install worklet dependencies
+        working-directory: apps/mobile/modules/bb-holepunch-p2p/worklet
+        run: npm ci --no-audit --no-fund
+
+      - name: Pack and verify BareKit worklet for arm64-v8a and x86_64
+        working-directory: apps/mobile/modules/bb-holepunch-p2p
+        run: |
+          declare -A expected_sha=(
+            [arm64-v8a]="0f94de0fd082666164722b0a4a529bd5b72143477be5e9d399215602fc9f6d18"
+            [x86_64]="44b4fd1a8f46e41b97020c12ac17a7218b349e8726885f2fa672083905e0fd81"
+          )
+          for abi in arm64-v8a x86_64; do
+            echo "=== Packing BareKit worklet for ${abi} ==="
+            node worklet/pack.mjs --abi "$abi"
+
+            bundle="android/src/main/generated-assets/bb-p2p-worklet.bundle"
+            lib_dir="android/src/main/generated-jniLibs/${abi}"
+            bare_kit="${lib_dir}/libbare-kit.so"
+            dup_cpp="${lib_dir}/libc++_shared.so"
+
+            test -s "$bundle"
+            test -f "$bare_kit"
+            actual_sha=$(sha256sum "$bare_kit" | awk '{print $1}')
+            if [ "$actual_sha" != "${expected_sha[$abi]}" ]; then
+              echo "Pinned libbare-kit.so SHA-256 mismatch for ${abi}: expected ${expected_sha[$abi]}, got ${actual_sha}" >&2
+              exit 1
+            fi
+            if [ -e "$dup_cpp" ]; then
+              echo "Forbidden duplicate libc++_shared.so found in ${lib_dir}" >&2
+              exit 1
+            fi
+            echo "Verified ${abi}: bundle=$(wc -c < "$bundle") bytes, libbare-kit.so=${actual_sha}, duplicate libc++_shared.so=absent"
+          done

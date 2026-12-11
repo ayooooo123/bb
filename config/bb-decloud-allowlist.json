@@ -209,6 +209,7 @@
     "packages/bundled-plugins/package.json",
     "packages/config/src/env-vars.ts",
     "packages/plugin-build/src/build-plugin-server.ts",
+    "package.json",
     "plugins/bb-official.json",
     "plugins/push-notifications/sender.ts",
     "plugins/push-notifications/server.test.ts",
