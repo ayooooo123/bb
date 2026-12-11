@@ -13,8 +13,11 @@ import process from "node:process";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  parseLegacyMergeTreeOutput,
+  checkUpstreamSync,
   parseWriteTreeConflicts,
+  rollbackSyncBranch,
+  validateBranchName,
+  validateRemoteName,
 } from "./sync-upstream.mjs";
 
 const SYNC_SCRIPT_PATH = fileURLToPath(
@@ -76,6 +79,18 @@ function createFixtureRepo(options = {}) {
   git(upstreamWork, ["init", "--initial-branch=main"]);
   writeFileSync(path.join(upstreamWork, "shared.txt"), "base-line\n", "utf8");
   writeFileSync(path.join(upstreamWork, "upstream-only.txt"), "v1\n", "utf8");
+  if (options.binaryAndRenameConflict) {
+    writeFileSync(
+      path.join(upstreamWork, "blob.bin"),
+      Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0x00, 0x10]),
+    );
+    writeFileSync(
+      path.join(upstreamWork, "rename-base.txt"),
+      "line-1\nline-2\nline-3\n",
+      "utf8",
+    );
+    git(upstreamWork, ["add", "blob.bin", "rename-base.txt"]);
+  }
   git(upstreamWork, ["add", "shared.txt", "upstream-only.txt"]);
   git(upstreamWork, ["commit", "-m", "initial upstream commit"]);
   git(upstreamWork, ["remote", "add", "origin", upstreamBare]);
@@ -90,6 +105,14 @@ function createFixtureRepo(options = {}) {
       "fork-conflicting-line\n",
       "utf8",
     );
+  }
+  if (options.binaryAndRenameConflict) {
+    writeFileSync(
+      path.join(forkWork, "blob.bin"),
+      Buffer.from([0x00, 0xaa, 0xbb, 0xcc, 0x00, 0xdd]),
+    );
+    git(forkWork, ["mv", "rename-base.txt", "rename-fork.txt"]);
+    git(forkWork, ["add", "blob.bin"]);
   }
   writeGateStub(
     forkWork,
@@ -130,6 +153,17 @@ function createFixtureRepo(options = {}) {
     git(upstreamWork, ["push", "origin", "main"]);
   }
 
+  if (options.binaryAndRenameConflict) {
+    writeFileSync(
+      path.join(upstreamWork, "blob.bin"),
+      Buffer.from([0x00, 0x11, 0x22, 0x33, 0x00, 0x44]),
+    );
+    git(upstreamWork, ["mv", "rename-base.txt", "rename-upstream.txt"]);
+    git(upstreamWork, ["add", "blob.bin"]);
+    git(upstreamWork, ["commit", "-m", "upstream binary and rename updates"]);
+    git(upstreamWork, ["push", "origin", "main"]);
+  }
+
   return {
     baseDir,
     forkWork,
@@ -139,11 +173,65 @@ function createFixtureRepo(options = {}) {
 }
 
 describe("sync-upstream.mjs", () => {
-  it("reports clean merge in --check without touching a dirty working tree or HEAD", () => {
+  it("validates remote and branch names strictly and rejects --skip-gates", () => {
+    assert.throws(() => validateRemoteName("-upstream"), /Invalid git remote/u);
+    assert.throws(() => validateRemoteName("up:stream"), /Invalid git remote/u);
+    assert.throws(
+      () => validateRemoteName("up..stream"),
+      /Invalid git remote/u,
+    );
+    assert.throws(() => validateRemoteName("up stream"), /Invalid git remote/u);
+    assert.throws(
+      () => validateBranchName("main:refs/heads/main"),
+      /Invalid branch/u,
+    );
+    assert.throws(() => validateBranchName("-main"), /Invalid branch/u);
+    assert.throws(() => validateBranchName("a..b"), /Invalid branch/u);
+    assert.throws(() => validateBranchName("bad branch"), /Invalid branch/u);
+    assert.throws(
+      () => validateBranchName("refs/heads/main"),
+      /Invalid branch/u,
+    );
+    assert.equal(validateRemoteName("upstream"), "upstream");
+    assert.equal(
+      validateBranchName("feat/holepunch-p2p-decloud"),
+      "feat/holepunch-p2p-decloud",
+    );
+
+    const fixture = createFixtureRepo({ upstreamAddsCleanCommit: true });
+    try {
+      const badRefspec = runSyncCli(fixture.forkWork, [
+        "--check",
+        "--upstream-branch",
+        "main:refs/heads/pwned",
+      ]);
+      assert.equal(badRefspec.status, 1);
+      assert.match(badRefspec.stderr, /Invalid upstream branch name/u);
+
+      const skipFlag = runSyncCli(fixture.forkWork, [
+        "--apply",
+        "--skip-gates",
+      ]);
+      assert.equal(skipFlag.status, 1);
+      assert.match(skipFlag.stderr, /Unknown option: --skip-gates/u);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("fetches into FETCH_HEAD only during --check without mutating remote-tracking or local refs or dirty working tree", () => {
     const fixture = createFixtureRepo({ upstreamAddsCleanCommit: true });
     try {
       const headBefore = git(fixture.forkWork, ["rev-parse", "HEAD"]);
       const branchBefore = git(fixture.forkWork, ["branch", "--show-current"]);
+      const mainBefore = git(fixture.forkWork, [
+        "rev-parse",
+        "refs/heads/main",
+      ]);
+      const remoteTrackingBefore = git(fixture.forkWork, [
+        "rev-parse",
+        "refs/remotes/upstream/main",
+      ]);
       writeFileSync(
         path.join(fixture.forkWork, "untracked-note.txt"),
         "keep-me\n",
@@ -171,6 +259,14 @@ describe("sync-upstream.mjs", () => {
         branchBefore,
       );
       assert.equal(
+        git(fixture.forkWork, ["rev-parse", "refs/heads/main"]),
+        mainBefore,
+      );
+      assert.equal(
+        git(fixture.forkWork, ["rev-parse", "refs/remotes/upstream/main"]),
+        remoteTrackingBefore,
+      );
+      assert.equal(
         git(fixture.forkWork, ["status", "--porcelain=v1"]),
         statusBefore,
       );
@@ -178,6 +274,54 @@ describe("sync-upstream.mjs", () => {
         readFileSync(path.join(fixture.forkWork, "fork-only.txt"), "utf8"),
         "local-uncommitted-edit\n",
       );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("detects binary and rename conflicts in both default and isolated worktree fallback paths", () => {
+    const fixture = createFixtureRepo({ binaryAndRenameConflict: true });
+    try {
+      const worktreesBefore = git(fixture.forkWork, [
+        "worktree",
+        "list",
+        "--porcelain",
+      ]);
+
+      const defaultReport = checkUpstreamSync(fixture.forkWork, {
+        dryRunStrategy: "auto",
+      });
+      assert.equal(defaultReport.status, "conflicts");
+      assert.equal(defaultReport.hasConflicts, true);
+      assert.ok(
+        defaultReport.conflicts.includes("blob.bin"),
+        `Expected blob.bin in ${JSON.stringify(defaultReport.conflicts)}`,
+      );
+      assert.ok(
+        defaultReport.conflicts.some((entry) => entry.startsWith("rename-")),
+        `Expected rename conflict in ${JSON.stringify(defaultReport.conflicts)}`,
+      );
+
+      const fallbackReport = checkUpstreamSync(fixture.forkWork, {
+        dryRunStrategy: "worktree",
+      });
+      assert.equal(fallbackReport.dryRunMethod, "worktree-merge");
+      assert.equal(fallbackReport.status, "conflicts");
+      assert.equal(fallbackReport.hasConflicts, true);
+      assert.ok(
+        fallbackReport.conflicts.includes("blob.bin"),
+        `Expected blob.bin in ${JSON.stringify(fallbackReport.conflicts)}`,
+      );
+      assert.ok(
+        fallbackReport.conflicts.some((entry) => entry.startsWith("rename-")),
+        `Expected rename conflict in ${JSON.stringify(fallbackReport.conflicts)}`,
+      );
+
+      assert.equal(
+        git(fixture.forkWork, ["worktree", "list", "--porcelain"]),
+        worktreesBefore,
+      );
+      assert.equal(git(fixture.forkWork, ["status", "--porcelain=v1"]), "");
     } finally {
       fixture.cleanup();
     }
@@ -241,18 +385,45 @@ describe("sync-upstream.mjs", () => {
         git(fixture.forkWork, ["branch", "--show-current"]),
         branchBefore,
       );
-      const syncBranches = git(fixture.forkWork, [
-        "branch",
-        "--list",
-        "sync/*",
-      ]);
-      assert.equal(syncBranches, "");
+      assert.equal(git(fixture.forkWork, ["branch", "--list", "sync/*"]), "");
     } finally {
       fixture.cleanup();
     }
   });
 
-  it("refuses --apply cleanly when upstream merge would conflict", () => {
+  it("refuses --apply when paused rebase-merge or rebase-apply (git am) state exists", () => {
+    for (const sentinel of ["rebase-merge", "rebase-apply"]) {
+      const fixture = createFixtureRepo({ upstreamAddsCleanCommit: true });
+      try {
+        const mainBefore = git(fixture.forkWork, [
+          "rev-parse",
+          "refs/heads/main",
+        ]);
+        const gitSentinelPath = git(fixture.forkWork, [
+          "rev-parse",
+          "--git-path",
+          sentinel,
+        ]);
+        const resolvedSentinel = path.isAbsolute(gitSentinelPath)
+          ? gitSentinelPath
+          : path.join(fixture.forkWork, gitSentinelPath);
+        mkdirSync(resolvedSentinel, { recursive: true });
+
+        const run = runSyncCli(fixture.forkWork, ["--apply"]);
+        assert.equal(run.status, 1);
+        assert.match(run.stderr, new RegExp(sentinel, "u"));
+        assert.equal(
+          git(fixture.forkWork, ["rev-parse", "refs/heads/main"]),
+          mainBefore,
+        );
+        assert.equal(git(fixture.forkWork, ["branch", "--list", "sync/*"]), "");
+      } finally {
+        fixture.cleanup();
+      }
+    }
+  });
+
+  it("refuses --apply cleanly on conflict without advancing local main", () => {
     const fixture = createFixtureRepo({
       forkEditsShared: true,
       upstreamEditsShared: true,
@@ -260,10 +431,18 @@ describe("sync-upstream.mjs", () => {
     try {
       const branchBefore = git(fixture.forkWork, ["branch", "--show-current"]);
       const headBefore = git(fixture.forkWork, ["rev-parse", "HEAD"]);
+      const mainBefore = git(fixture.forkWork, [
+        "rev-parse",
+        "refs/heads/main",
+      ]);
 
       const run = runSyncCli(fixture.forkWork, ["--apply"]);
       assert.equal(run.status, 1);
       assert.match(run.stderr, /conflicting file\(s\): shared\.txt/u);
+      assert.equal(
+        git(fixture.forkWork, ["rev-parse", "refs/heads/main"]),
+        mainBefore,
+      );
       assert.equal(
         git(fixture.forkWork, ["branch", "--show-current"]),
         branchBefore,
@@ -276,7 +455,7 @@ describe("sync-upstream.mjs", () => {
     }
   });
 
-  it("fast-forwards local main, creates sync/upstream-<shortsha>, merges, and runs gates on clean --apply", () => {
+  it("creates sync/upstream-<shortsha>, merges, runs mandatory gates, and then fast-forwards local main on clean --apply", () => {
     const fixture = createFixtureRepo({ upstreamAddsCleanCommit: true });
     try {
       const expectedUpstreamSha = git(fixture.upstreamWork, [
@@ -294,6 +473,7 @@ describe("sync-upstream.mjs", () => {
       const report = JSON.parse(run.stdout);
 
       assert.equal(report.applied, true);
+      assert.equal(report.rolledBack, false);
       assert.equal(report.gatesPassed, true);
       assert.equal(report.syncBranch, `sync/upstream-${expectedShortSha}`);
       assert.equal(report.mainFastForward.action, "fast-forwarded");
@@ -320,50 +500,65 @@ describe("sync-upstream.mjs", () => {
     }
   });
 
-  it("fails --apply when a post-merge gate fails", () => {
+  it("rolls back cleanly and keeps local main untouched when a mandatory post-merge gate fails", () => {
     const fixture = createFixtureRepo({
       upstreamAddsCleanCommit: true,
       decloudGateExitCode: 1,
     });
     try {
+      const branchBefore = git(fixture.forkWork, ["branch", "--show-current"]);
+      const headBefore = git(fixture.forkWork, ["rev-parse", "HEAD"]);
+      const mainBefore = git(fixture.forkWork, [
+        "rev-parse",
+        "refs/heads/main",
+      ]);
+
       const run = runSyncCli(fixture.forkWork, ["--apply", "--json"]);
       assert.equal(run.status, 1);
       const report = JSON.parse(run.stdout);
-      assert.equal(report.applied, true);
+      assert.equal(report.applied, false);
+      assert.equal(report.rolledBack, true);
       assert.equal(report.gatesPassed, false);
       assert.equal(report.gates[0].status, 1);
+
+      assert.equal(
+        git(fixture.forkWork, ["branch", "--show-current"]),
+        branchBefore,
+      );
+      assert.equal(git(fixture.forkWork, ["rev-parse", "HEAD"]), headBefore);
+      assert.equal(
+        git(fixture.forkWork, ["rev-parse", "refs/heads/main"]),
+        mainBefore,
+      );
+      assert.equal(git(fixture.forkWork, ["branch", "--list", "sync/*"]), "");
+      assert.equal(git(fixture.forkWork, ["status", "--porcelain=v1"]), "");
     } finally {
       fixture.cleanup();
     }
   });
 
-  it("parses both modern --write-tree and legacy merge-tree conflict outputs", () => {
+  it("propagates rollback errors instead of swallowing cleanup failures", () => {
+    const fixture = createFixtureRepo({ upstreamAddsCleanCommit: false });
+    try {
+      assert.throws(
+        () =>
+          rollbackSyncBranch(
+            fixture.forkWork,
+            { type: "branch", ref: "nonexistent-branch-for-rollback-test" },
+            "feat/holepunch-p2p-decloud",
+          ),
+        /Rollback failed:/u,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("parses modern merge-tree --write-tree NUL-delimited conflict output", () => {
     const writeTreeRaw = "abc123\0apps/server/src/server.ts\0package.json\0\0";
     assert.deepEqual(parseWriteTreeConflicts(writeTreeRaw), [
       "apps/server/src/server.ts",
       "package.json",
-    ]);
-
-    const legacyRaw = [
-      "merged",
-      "  result 100644 1111111111111111111111111111111111111111 clean.txt",
-      "changed in both",
-      "  base   100644 2222222222222222222222222222222222222222 shared.txt",
-      "  our    100644 3333333333333333333333333333333333333333 shared.txt",
-      "  their  100644 4444444444444444444444444444444444444444 shared.txt",
-      "@@ -1 +1,5 @@",
-      "+<<<<<<< .our",
-      "+fork",
-      "+=======",
-      "+upstream",
-      "+>>>>>>> .their",
-      "added in both",
-      "  our    100644 5555555555555555555555555555555555555555 both-added.txt",
-      "  their  100644 6666666666666666666666666666666666666666 both-added.txt",
-    ].join("\n");
-    assert.deepEqual(parseLegacyMergeTreeOutput(legacyRaw), [
-      "both-added.txt",
-      "shared.txt",
     ]);
   });
 });

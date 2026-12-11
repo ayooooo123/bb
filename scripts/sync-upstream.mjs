@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -23,11 +24,83 @@ const IN_PROGRESS_GIT_SENTINELS = [
   "REBASE_HEAD",
   "CHERRY_PICK_HEAD",
   "REVERT_HEAD",
+  "rebase-merge",
+  "rebase-apply",
   "BISECT_LOG",
 ];
 
+const COMMIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u;
+const REMOTE_NAME_RE = /^[A-Za-z0-9._-]+$/u;
+const FORBIDDEN_REF_CHARS = new Set([":", "~", "^", "?", "*", "[", "\\"]);
+
+function hasForbiddenRefChar(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+    const ch = value[i];
+    if (/\s/u.test(ch) || FORBIDDEN_REF_CHARS.has(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizePath(filePath) {
   return filePath.split("\\").join("/");
+}
+
+export function validateRemoteName(name) {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new Error("Remote name must be a non-empty string.");
+  }
+  if (
+    name.startsWith("-") ||
+    name === "." ||
+    name === ".." ||
+    name.includes("..") ||
+    !REMOTE_NAME_RE.test(name)
+  ) {
+    throw new Error(
+      `Invalid git remote name "${name}": must contain only letters, digits, ".", "_", or "-" and must not start with "-" or contain "..".`,
+    );
+  }
+  return name;
+}
+
+export function validateBranchName(name, label = "branch") {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new Error(`Invalid ${label} name: must be a non-empty string.`);
+  }
+  if (
+    name.startsWith("-") ||
+    name.startsWith("/") ||
+    name.endsWith("/") ||
+    name.endsWith(".") ||
+    name.startsWith("refs/") ||
+    name.includes("..") ||
+    name.includes("//") ||
+    name.includes("@{") ||
+    name === "@" ||
+    hasForbiddenRefChar(name)
+  ) {
+    throw new Error(
+      `Invalid ${label} name "${name}": refspecs, leading "-", "..", whitespace, and git metacharacters are not allowed.`,
+    );
+  }
+  for (const segment of name.split("/")) {
+    if (
+      segment.length === 0 ||
+      segment.startsWith(".") ||
+      segment.endsWith(".lock")
+    ) {
+      throw new Error(
+        `Invalid ${label} name "${name}": branch path segments must not be empty, start with ".", or end with ".lock".`,
+      );
+    }
+  }
+  return name;
 }
 
 function runGitCapture(root, args) {
@@ -58,7 +131,7 @@ function runGitStrict(root, args) {
   return result.stdout;
 }
 
-function tryResolveCommit(root, ref) {
+function tryResolveCommitOid(root, ref) {
   const result = runGitCapture(root, [
     "rev-parse",
     "--verify",
@@ -68,20 +141,38 @@ function tryResolveCommit(root, ref) {
   if (result.status !== 0) {
     return null;
   }
-  const sha = result.stdout.trim();
-  return sha.length > 0 ? sha : null;
+  const oid = result.stdout.trim();
+  return COMMIT_OID_RE.test(oid) ? oid : null;
+}
+
+function resolveCommitOidStrict(root, ref, description) {
+  const oid = tryResolveCommitOid(root, ref);
+  if (oid === null) {
+    throw new Error(
+      `Could not resolve ${description} ("${ref}") to an exact commit OID.`,
+    );
+  }
+  return oid;
 }
 
 function resolveForkRef(root, forkBranch) {
-  const directSha = tryResolveCommit(root, forkBranch);
-  if (directSha !== null) {
-    return { ref: forkBranch, sha: directSha };
+  validateBranchName(forkBranch, "fork branch");
+  const localRef = `refs/heads/${forkBranch}`;
+  const localSha = tryResolveCommitOid(root, localRef);
+  if (localSha !== null) {
+    return { ref: forkBranch, sha: localSha };
   }
-  if (!forkBranch.startsWith("origin/") && !forkBranch.startsWith("refs/")) {
-    const remoteRef = `origin/${forkBranch}`;
-    const remoteSha = tryResolveCommit(root, remoteRef);
+  if (forkBranch.startsWith("origin/")) {
+    const remoteRef = `refs/remotes/${forkBranch}`;
+    const remoteSha = tryResolveCommitOid(root, remoteRef);
     if (remoteSha !== null) {
-      return { ref: remoteRef, sha: remoteSha };
+      return { ref: forkBranch, sha: remoteSha };
+    }
+  } else {
+    const originRef = `refs/remotes/origin/${forkBranch}`;
+    const originSha = tryResolveCommitOid(root, originRef);
+    if (originSha !== null) {
+      return { ref: `origin/${forkBranch}`, sha: originSha };
     }
   }
   throw new Error(
@@ -111,17 +202,18 @@ function getWorktreeDirtyEntries(root) {
   return entries;
 }
 
-function findInProgressOperation(root) {
+function resolveGitPath(root, sentinel) {
+  const gitPath = runGitStrict(root, [
+    "rev-parse",
+    "--git-path",
+    sentinel,
+  ]).trim();
+  return path.isAbsolute(gitPath) ? gitPath : path.join(root, gitPath);
+}
+
+export function findInProgressOperation(root) {
   for (const sentinel of IN_PROGRESS_GIT_SENTINELS) {
-    const gitPath = runGitStrict(root, [
-      "rev-parse",
-      "--git-path",
-      sentinel,
-    ]).trim();
-    const resolved = path.isAbsolute(gitPath)
-      ? gitPath
-      : path.join(root, gitPath);
-    if (existsSync(resolved)) {
+    if (existsSync(resolveGitPath(root, sentinel))) {
       return sentinel;
     }
   }
@@ -164,56 +256,165 @@ export function parseWriteTreeConflicts(stdout) {
   return [...files].sort();
 }
 
-export function parseLegacyMergeTreeOutput(stdout) {
+function collectUnmergedPaths(worktreeDir) {
   const conflicts = new Set();
-  const lines = stdout.split("\n");
-  let currentHeader = "";
-  let currentPaths = [];
-  let sectionHasConflict = false;
-
-  const flushSection = () => {
-    if (!sectionHasConflict) return;
-    for (const filePath of currentPaths) {
-      conflicts.add(normalizePath(filePath));
-    }
-  };
-
-  for (const line of lines) {
-    if (
-      line.length > 0 &&
-      !line.startsWith(" ") &&
-      !line.startsWith("+") &&
-      !line.startsWith("-") &&
-      !line.startsWith("@")
-    ) {
-      flushSection();
-      currentHeader = line.trim();
-      currentPaths = [];
-      sectionHasConflict =
-        currentHeader === "added in both" ||
-        currentHeader === "removed in local" ||
-        currentHeader === "removed in remote";
-      continue;
-    }
-    const metaMatch = line.match(
-      /^\s+(?:base|our|their|result)\s+\d{6}\s+[0-9a-f]{40,64}\s+(.+)$/u,
-    );
-    if (metaMatch) {
-      const candidate = metaMatch[1].trim();
-      if (candidate.length > 0 && !currentPaths.includes(candidate)) {
-        currentPaths.push(candidate);
+  const diffRes = runGitCapture(worktreeDir, [
+    "diff",
+    "--name-only",
+    "--diff-filter=U",
+    "-z",
+  ]);
+  if (diffRes.status === 0) {
+    for (const token of diffRes.stdout.split("\0")) {
+      if (token) {
+        conflicts.add(normalizePath(token));
       }
-      continue;
-    }
-    if (/^[+ ]?<{7}\s/u.test(line)) {
-      sectionHasConflict = true;
     }
   }
-  flushSection();
+  const unmergedRes = runGitCapture(worktreeDir, [
+    "ls-files",
+    "--unmerged",
+    "-z",
+  ]);
+  if (unmergedRes.status === 0) {
+    for (const token of unmergedRes.stdout.split("\0")) {
+      const tabIdx = token.indexOf("\t");
+      if (tabIdx >= 0) {
+        const filePath = token.slice(tabIdx + 1);
+        if (filePath) {
+          conflicts.add(normalizePath(filePath));
+        }
+      }
+    }
+  }
   return [...conflicts].sort();
 }
 
-function dryRunMerge(root, mergeBase, forkSha, upstreamSha) {
+export function dryRunMergeWithWorktree(root, forkSha, upstreamSha) {
+  const tmpParent = realpathSync(
+    mkdtempSync(path.join(tmpdir(), "bb-sync-dryrun-")),
+  );
+  const tmpDir = path.join(tmpParent, "wt");
+  let worktreeAdded = false;
+  let primaryError = null;
+  let result = null;
+
+  try {
+    runGitStrict(root, [
+      "worktree",
+      "add",
+      "--detach",
+      "--quiet",
+      tmpDir,
+      forkSha,
+    ]);
+    worktreeAdded = true;
+
+    const merge = runGitCapture(tmpDir, [
+      "merge",
+      "--no-commit",
+      "--no-ff",
+      "--no-edit",
+      upstreamSha,
+    ]);
+    if (merge.error) {
+      throw merge.error;
+    }
+    if (merge.status === 0) {
+      result = {
+        method: "worktree-merge",
+        hasConflicts: false,
+        conflicts: [],
+        treeOid: null,
+      };
+    } else {
+      const conflicts = collectUnmergedPaths(tmpDir);
+      if (conflicts.length === 0) {
+        const detail = (merge.stderr || merge.stdout).trim();
+        throw new Error(
+          `Isolated worktree merge dry-run failed without unmerged paths (exit ${merge.status})${detail ? `: ${detail}` : ""}`,
+        );
+      }
+      result = {
+        method: "worktree-merge",
+        hasConflicts: true,
+        conflicts,
+        treeOid: null,
+      };
+    }
+  } catch (error) {
+    primaryError = error instanceof Error ? error : new Error(String(error));
+  } finally {
+    const cleanupErrors = [];
+    if (worktreeAdded) {
+      try {
+        if (existsSync(resolveGitPath(tmpDir, "MERGE_HEAD"))) {
+          const abortRes = runGitCapture(tmpDir, ["merge", "--abort"]);
+          if (abortRes.status !== 0) {
+            cleanupErrors.push(
+              `git merge --abort failed (exit ${abortRes.status}): ${(abortRes.stderr || abortRes.stdout).trim()}`,
+            );
+          }
+        }
+      } catch (error) {
+        cleanupErrors.push(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+
+      const removeRes = runGitCapture(root, [
+        "worktree",
+        "remove",
+        "--force",
+        tmpDir,
+      ]);
+      if (removeRes.status !== 0) {
+        cleanupErrors.push(
+          `git worktree remove --force failed (exit ${removeRes.status}): ${(removeRes.stderr || removeRes.stdout).trim()}`,
+        );
+      }
+    }
+
+    if (existsSync(tmpParent)) {
+      try {
+        rmSync(tmpParent, { recursive: true, force: true });
+      } catch (error) {
+        cleanupErrors.push(
+          `Failed to remove ${tmpParent}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    if (worktreeAdded) {
+      const pruneRes = runGitCapture(root, ["worktree", "prune"]);
+      if (pruneRes.status !== 0) {
+        cleanupErrors.push(
+          `git worktree prune failed (exit ${pruneRes.status}): ${(pruneRes.stderr || pruneRes.stdout).trim()}`,
+        );
+      }
+    }
+
+    if (cleanupErrors.length > 0) {
+      const cleanupMsg = `Temporary dry-run worktree cleanup failed: ${cleanupErrors.join("; ")}`;
+      if (primaryError !== null) {
+        primaryError = new Error(`${primaryError.message}; ${cleanupMsg}`);
+      } else {
+        primaryError = new Error(cleanupMsg);
+      }
+    }
+  }
+
+  if (primaryError !== null) {
+    throw primaryError;
+  }
+  return result;
+}
+
+function dryRunMerge(root, forkSha, upstreamSha, strategy = "auto") {
+  if (strategy === "worktree") {
+    return dryRunMergeWithWorktree(root, forkSha, upstreamSha);
+  }
+
   const modern = runGitCapture(root, [
     "merge-tree",
     "--write-tree",
@@ -255,27 +456,7 @@ function dryRunMerge(root, mergeBase, forkSha, upstreamSha) {
     (stderrLower.includes("unknown option") ||
       stderrLower.includes("usage: git merge-tree"))
   ) {
-    const legacy = runGitCapture(root, [
-      "merge-tree",
-      mergeBase,
-      forkSha,
-      upstreamSha,
-    ]);
-    if (legacy.error) {
-      throw legacy.error;
-    }
-    if (legacy.status !== 0) {
-      throw new Error(
-        `Legacy git merge-tree failed (exit ${legacy.status}): ${legacy.stderr.trim()}`,
-      );
-    }
-    const conflicts = parseLegacyMergeTreeOutput(legacy.stdout);
-    return {
-      method: "merge-tree-legacy",
-      hasConflicts: conflicts.length > 0,
-      conflicts,
-      treeOid: null,
-    };
+    return dryRunMergeWithWorktree(root, forkSha, upstreamSha);
   }
 
   throw new Error(
@@ -283,29 +464,65 @@ function dryRunMerge(root, mergeBase, forkSha, upstreamSha) {
   );
 }
 
-function fetchUpstream(root, remote, branch) {
-  const remoteCheck = runGitCapture(root, ["remote", "get-url", remote]);
+function ensureRemoteConfigured(root, remote) {
+  const remoteCheck = runGitCapture(root, ["remote", "get-url", "--", remote]);
   if (remoteCheck.status !== 0) {
     throw new Error(
       `Git remote "${remote}" is not configured. Add it with: git remote add ${remote} https://github.com/get-bb/bb.git`,
     );
   }
-  runGitStrict(root, ["fetch", "--no-tags", remote, branch]);
 }
 
-function computeStatus(root, options) {
-  const upstreamRef = `${options.upstreamRemote}/${options.upstreamBranch}`;
-  if (!options.noFetch) {
-    fetchUpstream(root, options.upstreamRemote, options.upstreamBranch);
-  }
+function resolveUpstreamSha(root, options, mode) {
+  const remote = validateRemoteName(options.upstreamRemote);
+  const branch = validateBranchName(options.upstreamBranch, "upstream branch");
+  const upstreamRef = `${remote}/${branch}`;
 
-  const upstreamSha = tryResolveCommit(root, upstreamRef);
-  if (upstreamSha === null) {
-    throw new Error(
-      `Could not resolve upstream ref "${upstreamRef}". Run with fetch enabled or verify the remote branch exists.`,
+  if (options.noFetch) {
+    const sha = resolveCommitOidStrict(
+      root,
+      `refs/remotes/${remote}/${branch}`,
+      `upstream tracking ref "${upstreamRef}"`,
     );
+    return { upstreamRef, upstreamSha: sha };
   }
 
+  ensureRemoteConfigured(root, remote);
+
+  if (mode === "check") {
+    runGitStrict(root, [
+      "fetch",
+      "--no-tags",
+      "--refmap=",
+      "--",
+      remote,
+      `refs/heads/${branch}`,
+    ]);
+    const sha = resolveCommitOidStrict(
+      root,
+      "FETCH_HEAD",
+      `fetched upstream ref "${upstreamRef}"`,
+    );
+    return { upstreamRef, upstreamSha: sha };
+  }
+
+  runGitStrict(root, [
+    "fetch",
+    "--no-tags",
+    "--",
+    remote,
+    `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`,
+  ]);
+  const sha = resolveCommitOidStrict(
+    root,
+    `refs/remotes/${remote}/${branch}`,
+    `fetched upstream tracking ref "${upstreamRef}"`,
+  );
+  return { upstreamRef, upstreamSha: sha };
+}
+
+function computeStatus(root, options, mode) {
+  const { upstreamRef, upstreamSha } = resolveUpstreamSha(root, options, mode);
   const fork = resolveForkRef(root, options.forkBranch);
   const upstreamShortSha = runGitStrict(root, [
     "rev-parse",
@@ -317,11 +534,11 @@ function computeStatus(root, options) {
     "--short=9",
     fork.sha,
   ]).trim();
-  const mergeBase = runGitStrict(root, [
+  const mergeBase = resolveCommitOidStrict(
+    root,
+    runGitStrict(root, ["merge-base", fork.sha, upstreamSha]).trim(),
     "merge-base",
-    fork.sha,
-    upstreamSha,
-  ]).trim();
+  );
 
   const countsRaw = runGitStrict(root, [
     "rev-list",
@@ -352,7 +569,12 @@ function computeStatus(root, options) {
     };
   }
 
-  const dryRun = dryRunMerge(root, mergeBase, fork.sha, upstreamSha);
+  const dryRun = dryRunMerge(
+    root,
+    fork.sha,
+    upstreamSha,
+    options.dryRunStrategy ?? "auto",
+  );
   const untouchedCloudConflicts = dryRun.conflicts.filter((filePath) =>
     UNTOUCHED_CLOUD_APPS.some((prefix) => filePath.startsWith(prefix)),
   );
@@ -375,17 +597,26 @@ function computeStatus(root, options) {
   };
 }
 
-function fastForwardLocalMain(root, mainBranch, upstreamSha) {
+function inspectLocalMainPlan(root, mainBranch, upstreamSha) {
+  validateBranchName(mainBranch, "main branch");
   const mainRef = `refs/heads/${mainBranch}`;
-  const localMainSha = tryResolveCommit(root, mainRef);
+  const localMainSha = tryResolveCommitOid(root, mainRef);
   if (localMainSha === null) {
-    return { action: "skipped-missing", previousSha: null, nextSha: null };
+    return {
+      action: "skipped-missing",
+      mainRef,
+      previousSha: null,
+      nextSha: null,
+      worktree: null,
+    };
   }
   if (localMainSha === upstreamSha) {
     return {
       action: "already-up-to-date",
+      mainRef,
       previousSha: localMainSha,
       nextSha: upstreamSha,
+      worktree: null,
     };
   }
 
@@ -408,35 +639,91 @@ function fastForwardLocalMain(root, mainBranch, upstreamSha) {
     : path.resolve(root);
 
   if (checkedOutWorktree === undefined) {
-    runGitStrict(root, ["update-ref", mainRef, upstreamSha, localMainSha]);
     return {
-      action: "fast-forwarded",
+      action: "fast-forward-ref",
+      mainRef,
       previousSha: localMainSha,
       nextSha: upstreamSha,
+      worktree: null,
     };
   }
 
   if (checkedOutWorktree === resolvedRoot) {
-    runGitStrict(root, ["merge", "--ff-only", upstreamSha]);
     return {
-      action: "fast-forwarded",
+      action: "fast-forward-checked-out",
+      mainRef,
       previousSha: localMainSha,
       nextSha: upstreamSha,
+      worktree: resolvedRoot,
     };
   }
 
   return {
     action: "skipped-other-worktree",
+    mainRef,
     previousSha: localMainSha,
     nextSha: upstreamSha,
     worktree: checkedOutWorktree,
   };
 }
 
+function applyLocalMainPlan(root, plan) {
+  if (plan.action === "fast-forward-ref") {
+    runGitStrict(root, [
+      "update-ref",
+      plan.mainRef,
+      plan.nextSha,
+      plan.previousSha,
+    ]);
+    return {
+      action: "fast-forwarded",
+      previousSha: plan.previousSha,
+      nextSha: plan.nextSha,
+    };
+  }
+  if (plan.action === "fast-forward-checked-out") {
+    const currentBranchRes = runGitCapture(root, [
+      "symbolic-ref",
+      "--quiet",
+      "HEAD",
+    ]);
+    if (
+      currentBranchRes.status === 0 &&
+      currentBranchRes.stdout.trim() === plan.mainRef
+    ) {
+      runGitStrict(root, ["merge", "--ff-only", plan.nextSha]);
+    } else {
+      runGitStrict(root, [
+        "update-ref",
+        plan.mainRef,
+        plan.nextSha,
+        plan.previousSha,
+      ]);
+    }
+    return {
+      action: "fast-forwarded",
+      previousSha: plan.previousSha,
+      nextSha: plan.nextSha,
+    };
+  }
+  return {
+    action: plan.action,
+    previousSha: plan.previousSha,
+    nextSha: plan.nextSha,
+    ...(plan.worktree === null ? {} : { worktree: plan.worktree }),
+  };
+}
+
 function runVerificationGate(root, scriptRelPath, extraArgs) {
   const fullPath = path.join(root, scriptRelPath);
   if (!existsSync(fullPath)) {
-    throw new Error(`Required verification script not found: ${scriptRelPath}`);
+    return {
+      script: scriptRelPath,
+      args: extraArgs,
+      status: 1,
+      stdout: "",
+      stderr: `Required verification script not found: ${scriptRelPath}`,
+    };
   }
   const result = spawnSync(process.execPath, [fullPath, ...extraArgs], {
     cwd: root,
@@ -448,7 +735,7 @@ function runVerificationGate(root, scriptRelPath, extraArgs) {
     args: extraArgs,
     status: result.status ?? 1,
     stdout: result.stdout ?? "",
-    stderr: result.stderr ?? "",
+    stderr: result.stderr || (result.error ? String(result.error) : ""),
   };
 }
 
@@ -462,36 +749,89 @@ function getCurrentCheckoutTarget(root) {
   if (branchResult.status === 0 && branchResult.stdout.trim().length > 0) {
     return { type: "branch", ref: branchResult.stdout.trim() };
   }
-  const sha = runGitStrict(root, ["rev-parse", "HEAD"]).trim();
+  const sha = resolveCommitOidStrict(root, "HEAD", "current HEAD");
   return { type: "detached", ref: sha };
 }
 
-function restoreCheckoutTarget(root, target) {
-  if (target.type === "branch") {
-    runGitCapture(root, ["checkout", target.ref]);
-  } else {
-    runGitCapture(root, ["checkout", "--detach", target.ref]);
+export function rollbackSyncBranch(root, previousCheckout, syncBranch) {
+  const rollbackErrors = [];
+
+  try {
+    if (existsSync(resolveGitPath(root, "MERGE_HEAD"))) {
+      const abortRes = runGitCapture(root, ["merge", "--abort"]);
+      if (abortRes.status !== 0) {
+        rollbackErrors.push(
+          `git merge --abort failed (exit ${abortRes.status}): ${(abortRes.stderr || abortRes.stdout).trim()}`,
+        );
+      }
+    }
+  } catch (error) {
+    rollbackErrors.push(error instanceof Error ? error.message : String(error));
+  }
+
+  const checkoutArgs =
+    previousCheckout.type === "branch"
+      ? ["checkout", previousCheckout.ref]
+      : ["checkout", "--detach", previousCheckout.ref];
+  const checkoutRes = runGitCapture(root, checkoutArgs);
+  if (checkoutRes.status !== 0) {
+    rollbackErrors.push(
+      `git ${checkoutArgs.join(" ")} failed (exit ${checkoutRes.status}): ${(checkoutRes.stderr || checkoutRes.stdout).trim()}`,
+    );
+  }
+
+  if (tryResolveCommitOid(root, `refs/heads/${syncBranch}`) !== null) {
+    const deleteRes = runGitCapture(root, ["branch", "-D", syncBranch]);
+    if (deleteRes.status !== 0) {
+      rollbackErrors.push(
+        `git branch -D ${syncBranch} failed (exit ${deleteRes.status}): ${(deleteRes.stderr || deleteRes.stdout).trim()}`,
+      );
+    }
+  }
+
+  if (rollbackErrors.length > 0) {
+    throw new Error(`Rollback failed: ${rollbackErrors.join("; ")}`);
   }
 }
 
 export function checkUpstreamSync(root, options = {}) {
   const resolvedOptions = {
-    upstreamRemote: options.upstreamRemote ?? DEFAULT_UPSTREAM_REMOTE,
-    upstreamBranch: options.upstreamBranch ?? DEFAULT_UPSTREAM_BRANCH,
-    forkBranch: options.forkBranch ?? DEFAULT_FORK_BRANCH,
+    upstreamRemote: validateRemoteName(
+      options.upstreamRemote ?? DEFAULT_UPSTREAM_REMOTE,
+    ),
+    upstreamBranch: validateBranchName(
+      options.upstreamBranch ?? DEFAULT_UPSTREAM_BRANCH,
+      "upstream branch",
+    ),
+    forkBranch: validateBranchName(
+      options.forkBranch ?? DEFAULT_FORK_BRANCH,
+      "fork branch",
+    ),
     noFetch: options.noFetch ?? false,
+    dryRunStrategy: options.dryRunStrategy ?? "auto",
   };
-  return computeStatus(root, resolvedOptions);
+  return computeStatus(root, resolvedOptions, "check");
 }
 
 export function applyUpstreamSync(root, options = {}) {
   const resolvedOptions = {
-    upstreamRemote: options.upstreamRemote ?? DEFAULT_UPSTREAM_REMOTE,
-    upstreamBranch: options.upstreamBranch ?? DEFAULT_UPSTREAM_BRANCH,
-    forkBranch: options.forkBranch ?? DEFAULT_FORK_BRANCH,
-    mainBranch: options.mainBranch ?? DEFAULT_MAIN_BRANCH,
+    upstreamRemote: validateRemoteName(
+      options.upstreamRemote ?? DEFAULT_UPSTREAM_REMOTE,
+    ),
+    upstreamBranch: validateBranchName(
+      options.upstreamBranch ?? DEFAULT_UPSTREAM_BRANCH,
+      "upstream branch",
+    ),
+    forkBranch: validateBranchName(
+      options.forkBranch ?? DEFAULT_FORK_BRANCH,
+      "fork branch",
+    ),
+    mainBranch: validateBranchName(
+      options.mainBranch ?? DEFAULT_MAIN_BRANCH,
+      "main branch",
+    ),
     noFetch: options.noFetch ?? false,
-    skipGates: options.skipGates ?? false,
+    dryRunStrategy: options.dryRunStrategy ?? "auto",
   };
 
   const dirtyEntries = getWorktreeDirtyEntries(root);
@@ -512,20 +852,23 @@ export function applyUpstreamSync(root, options = {}) {
     );
   }
 
-  const status = computeStatus(root, resolvedOptions);
-  const mainResult = fastForwardLocalMain(
+  const status = computeStatus(root, resolvedOptions, "apply");
+  const mainPlan = inspectLocalMainPlan(
     root,
     resolvedOptions.mainBranch,
     status.upstreamSha,
   );
 
   if (status.behind === 0) {
+    const mainResult = applyLocalMainPlan(root, mainPlan);
     return {
       ...status,
       applied: false,
+      rolledBack: false,
       syncBranch: null,
       mainFastForward: mainResult,
       gates: [],
+      gatesPassed: true,
     };
   }
 
@@ -537,7 +880,7 @@ export function applyUpstreamSync(root, options = {}) {
   }
 
   const syncBranch = `sync/upstream-${status.upstreamShortSha}`;
-  if (tryResolveCommit(root, `refs/heads/${syncBranch}`) !== null) {
+  if (tryResolveCommitOid(root, `refs/heads/${syncBranch}`) !== null) {
     throw new Error(
       `Sync branch "${syncBranch}" already exists. Delete or inspect it before re-running --apply.`,
     );
@@ -556,36 +899,61 @@ export function applyUpstreamSync(root, options = {}) {
   ]);
   const unmerged = runGitStrict(root, ["ls-files", "--unmerged"]).trim();
   if (mergeResult.status !== 0 || unmerged.length > 0) {
-    runGitCapture(root, ["merge", "--abort"]);
-    restoreCheckoutTarget(root, previousCheckout);
-    runGitCapture(root, ["branch", "-D", syncBranch]);
     const detail = (mergeResult.stderr || mergeResult.stdout).trim();
+    try {
+      rollbackSyncBranch(root, previousCheckout, syncBranch);
+    } catch (rollbackError) {
+      const rbMsg =
+        rollbackError instanceof Error
+          ? rollbackError.message
+          : String(rollbackError);
+      throw new Error(
+        `Merge failed with unresolved conflicts${detail ? `: ${detail}` : ""}; ${rbMsg}`,
+      );
+    }
     throw new Error(
-      `Merge failed with unresolved conflicts and was aborted cleanly${detail ? `: ${detail}` : ""}`,
+      `Merge failed with unresolved conflicts and was rolled back cleanly${detail ? `: ${detail}` : ""}`,
     );
   }
 
-  const gates = [];
-  if (!resolvedOptions.skipGates) {
-    gates.push(
-      runVerificationGate(root, "scripts/check-decloud.mjs", [
-        "--check-patch-surface",
-        "--base",
-        status.upstreamSha,
-      ]),
-    );
-    gates.push(runVerificationGate(root, "scripts/check-repo-rules.mjs", []));
-  }
+  const gates = [
+    runVerificationGate(root, "scripts/check-decloud.mjs", [
+      "--check-patch-surface",
+      "--base",
+      status.upstreamSha,
+    ]),
+    runVerificationGate(root, "scripts/check-repo-rules.mjs", []),
+  ];
 
   const failedGates = gates.filter((gate) => gate.status !== 0);
+  if (failedGates.length > 0) {
+    rollbackSyncBranch(root, previousCheckout, syncBranch);
+    return {
+      ...status,
+      applied: false,
+      rolledBack: true,
+      syncBranch: null,
+      attemptedSyncBranch: syncBranch,
+      mainFastForward: {
+        action: "skipped-rolled-back",
+        previousSha: mainPlan.previousSha,
+        nextSha: mainPlan.previousSha,
+      },
+      gates,
+      gatesPassed: false,
+    };
+  }
+
+  const mainResult = applyLocalMainPlan(root, mainPlan);
   return {
     ...status,
     applied: true,
+    rolledBack: false,
     syncBranch,
-    mergeCommitSha: runGitStrict(root, ["rev-parse", "HEAD"]).trim(),
+    mergeCommitSha: resolveCommitOidStrict(root, "HEAD", "merge commit"),
     mainFastForward: mainResult,
     gates,
-    gatesPassed: failedGates.length === 0,
+    gatesPassed: true,
   };
 }
 
@@ -624,12 +992,17 @@ function formatApplyReport(result) {
       "  note: local main is checked out in another worktree; update it there with git merge --ff-only upstream/main",
     );
   }
-  if (!result.applied) {
+  if (result.rolledBack) {
+    lines.push(
+      `  result: rolled back ${result.attemptedSyncBranch} cleanly after mandatory gate failure (local main left untouched).`,
+    );
+  } else if (!result.applied) {
     lines.push("  result: fork branch is already up to date with upstream.");
     return lines.join("\n");
+  } else {
+    lines.push(`  sync branch: ${result.syncBranch}`);
+    lines.push(`  merge commit: ${result.mergeCommitSha.slice(0, 9)}`);
   }
-  lines.push(`  sync branch: ${result.syncBranch}`);
-  lines.push(`  merge commit: ${result.mergeCommitSha.slice(0, 9)}`);
   for (const gate of result.gates) {
     const label = `${gate.script} ${gate.args.join(" ")}`.trim();
     lines.push(`  gate [${gate.status === 0 ? "PASS" : "FAIL"}]: ${label}`);
@@ -640,7 +1013,7 @@ function formatApplyReport(result) {
       }
     }
   }
-  if (result.gatesPassed) {
+  if (result.applied && result.gatesPassed) {
     lines.push("  next steps (never force-push):");
     lines.push(`    git push -u origin ${result.syncBranch}`);
     lines.push(
@@ -656,17 +1029,16 @@ function printUsage() {
       "Usage: node scripts/sync-upstream.mjs (--check | --apply) [options]",
       "",
       "Modes (choose one):",
-      "  --check                    Read-only sync status and non-destructive merge-tree conflict dry-run",
-      "  --apply                    Fast-forward local main if clean, create sync/upstream-<sha> off fork, merge, and run gates",
+      "  --check                    Read-only sync status and non-destructive merge conflict dry-run",
+      "  --apply                    Create sync/upstream-<sha> off fork, merge upstream, run mandatory gates, then fast-forward local main",
       "",
       "Options:",
       "  --upstream-remote <name>   Upstream remote name (default: upstream)",
       "  --upstream-branch <name>   Upstream branch name (default: main)",
       "  --fork-branch <ref>        Fork integration branch (default: feat/holepunch-p2p-decloud)",
       "  --main-branch <name>       Local upstream mirror branch (default: main)",
-      "  --no-fetch                 Skip git fetch and use local refs",
+      "  --no-fetch                 Skip git fetch and use local remote-tracking refs",
       "  --fail-on-conflict         With --check, exit 2 when conflicts are detected",
-      "  --skip-gates               With --apply, skip post-merge decloud and repo-rule gates",
       "  --json                     Print machine-readable JSON output",
       "  --root <path>              Repository root override",
       "  -h, --help                 Show this help",
@@ -683,7 +1055,6 @@ export function parseArgs(argv) {
     mainBranch: DEFAULT_MAIN_BRANCH,
     noFetch: false,
     failOnConflict: false,
-    skipGates: false,
     json: false,
     root: undefined,
     help: false,
@@ -715,10 +1086,6 @@ export function parseArgs(argv) {
     }
     if (arg === "--fail-on-conflict") {
       options.failOnConflict = true;
-      continue;
-    }
-    if (arg === "--skip-gates") {
-      options.skipGates = true;
       continue;
     }
     if (arg === "--json") {
@@ -803,7 +1170,7 @@ export function main(argv = process.argv.slice(2)) {
     } else {
       console.log(formatApplyReport(result));
     }
-    if (result.applied && !result.gatesPassed) {
+    if (!result.gatesPassed) {
       return 1;
     }
     return 0;

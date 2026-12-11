@@ -34,7 +34,7 @@ git remote add upstream https://github.com/get-bb/bb.git
 
 ### 1. Read-Only Dry Run (`--check`)
 
-Check how far behind `feat/holepunch-p2p-decloud` is and run a non-destructive `git merge-tree --write-tree` conflict prediction without modifying the working tree or any branch:
+Check how far behind `feat/holepunch-p2p-decloud` is and run a non-destructive conflict dry-run (`git merge-tree --write-tree` on Git 2.38+, or an isolated temporary detached worktree merge on older Git) without modifying the working tree or any branch or tracking ref (`--check` fetches into `FETCH_HEAD` only):
 
 ```bash
 node scripts/sync-upstream.mjs --check
@@ -44,11 +44,11 @@ Optional flags:
 
 - `--json`: Emit machine-readable JSON status.
 - `--fail-on-conflict`: Exit with status `2` when conflicting files are predicted.
-- `--no-fetch`: Inspect local refs without contacting the remote.
+- `--no-fetch`: Inspect local remote-tracking refs without contacting the remote.
 
 ### 2. Clean Sync (`--apply`)
 
-From a **clean working tree**, fast-forward local `main` (when safe), create `sync/upstream-<shortsha>` off `feat/holepunch-p2p-decloud`, merge `upstream/main`, and run both static gates:
+From a **clean working tree**, create `sync/upstream-<shortsha>` off `feat/holepunch-p2p-decloud`, merge `upstream/main`, run both mandatory static gates (`check-decloud.mjs --check-patch-surface` and `check-repo-rules.mjs`), and then fast-forward local `main` (when safe):
 
 ```bash
 node scripts/sync-upstream.mjs --apply
@@ -56,9 +56,11 @@ node scripts/sync-upstream.mjs --apply
 
 Safety invariants enforced by `scripts/sync-upstream.mjs`:
 
-- Refuses to run on a dirty working tree (staged, unstaged, or untracked files) or during an in-progress merge/rebase/cherry-pick.
+- Strictly validates remote and branch names before calling `git` (rejects leading `-`, `:`, `..`, whitespace, and refspecs).
+- Refuses to run on a dirty working tree (staged, unstaged, or untracked files) or during any in-progress git operation (`MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge`, `rebase-apply`, `BISECT_LOG`).
 - Refuses to overwrite a diverged local `main` and skips moving `main` if it is checked out in another worktree.
-- Refuses to proceed if the merge dry-run detects conflicts (and aborts cleanly if an unexpected merge conflict occurs).
+- Refuses to proceed if the merge dry-run detects conflicts, and rolls back cleanly (aborting any merge, restoring the prior checkout, deleting the sync branch, and leaving local `main` untouched) if a merge or mandatory gate fails.
+- Both `check-decloud.mjs --check-patch-surface` and `check-repo-rules.mjs` are mandatory on `--apply` and cannot be bypassed.
 - Never pushes or force-pushes any branch.
 
 ### 3. Manual Conflict Resolution (When `--check` Reports Conflicts)
@@ -88,7 +90,7 @@ If `--check` lists conflicting files:
    - `apps/mobile/app.json` has no `expo.owner`, no `expo.extra.eas.projectId`, no `getbb.app` associated domains or Android intent filters, and keeps `android.usesCleartextTraffic: true`.
 4. **Keep URL allowlist counts exact.** If upstream adds or removes a cloud URL literal in an active scan root, audit whether the runtime path is dead/opt-in-gated and update `config/bb-decloud-allowlist.json` only when justified.
 5. **Keep privacy hygiene clean.** Never commit personal usernames, local home directory paths, or RFC 1918 LAN IP addresses into tracked files or commit messages.
-6. **Never force-push.** Push `sync/upstream-<shortsha>` with `git push -u origin sync/upstream-<shortsha>` and open a PR into `feat/holepunch-p2p-decloud` so the `Holepunch P2P Fork Gate` workflow runs end to end.
+6. **Never force-push.** Push `sync/upstream-<shortsha>` with `git push -u origin sync/upstream-<shortsha>` and open a PR into `feat/holepunch-p2p-decloud`. The `Holepunch P2P Fork Gate` workflow runs automatically on `push` and `pull_request` for `feat/holepunch-p2p-decloud`, `feat/phase*`, and `sync/*` branches (it intentionally omits `workflow_dispatch` because `main` mirrors `upstream/main`).
 
 ### 5. Post-Sync Verification Suite
 

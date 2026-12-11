@@ -11,7 +11,6 @@ on:
       - feat/holepunch-p2p-decloud
       - "feat/phase*"
       - "sync/*"
-  workflow_dispatch:
 
 env:
   PRIMARY_NODE_VERSION: "22.x"
@@ -34,8 +33,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Ensure origin/main is available
-        run: git fetch --no-tags origin main
+      - name: Fetch upstream main and PR base refs
+        env:
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags https://github.com/get-bb/bb.git refs/heads/main:refs/remotes/upstream/main
+          if [ -n "$PR_BASE_REF" ]; then
+            git fetch --no-tags origin "refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}"
+          fi
 
       - name: Set up Node and pnpm
         uses: ./.github/actions/setup-workspace-tools
@@ -43,64 +48,108 @@ jobs:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           pnpm-version: ${{ env.PNPM_VERSION }}
 
-      - name: Check decloud invariants and patch surface
-        run: node scripts/check-decloud.mjs --check-patch-surface --base origin/main
+      - name: Check decloud invariants and patch surface against upstream/main
+        run: node scripts/check-decloud.mjs --check-patch-surface --base refs/remotes/upstream/main
 
-      - name: Check repository rules
-        run: node scripts/check-repo-rules.mjs
+      - name: Check repository rules against PR event base
+        env:
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$PR_BASE_REF" ]; then
+            node scripts/check-repo-rules.mjs --base "origin/${PR_BASE_REF}"
+          else
+            node scripts/check-repo-rules.mjs --base refs/remotes/upstream/main
+          fi
 
       - name: Run upstream sync unit tests
         run: node --test scripts/sync-upstream.test.mjs
 
-      - name: Scan fork diff for personal paths and LAN IPs
+      - name: Scan all fork-changed paths and added lines for personal paths and LAN IPs
         run: |
           node --input-type=module <<'EOF'
           import { execFileSync } from "node:child_process";
 
-          const mergeBase = execFileSync("git", ["merge-base", "origin/main", "HEAD"], {
-            encoding: "utf8",
-          }).trim();
-          const diff = execFileSync(
+          const mergeBase = execFileSync(
             "git",
-            ["diff", "--no-renames", "-U0", mergeBase, "HEAD", "--", ".", ":!pnpm-lock.yaml"],
-            { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-          );
+            ["merge-base", "refs/remotes/upstream/main", "HEAD"],
+            { encoding: "utf8" },
+          ).trim();
 
-          const forbiddenPatterns = [
-            { label: "macOS personal home path", regex: /\/Users\/[A-Za-z0-9._-]+/u },
-            { label: "Linux personal home path", regex: /\/home\/[A-Za-z0-9._-]+/u },
-            { label: "RFC 1918 Class A private IP", regex: /\b10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u },
-            { label: "RFC 1918 Class C private IP", regex: /\b192\.168\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u },
-            { label: "RFC 1918 Class B private IP", regex: /\b172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u },
+          const forbiddenRules = [
+            { id: "macos-home-path", regex: /\/Users\/[A-Za-z0-9._-]+/u },
+            { id: "linux-home-path", regex: /\/home\/[A-Za-z0-9._-]+/u },
+            {
+              id: "rfc1918-class-a",
+              regex: /\b10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u,
+            },
+            {
+              id: "rfc1918-class-c",
+              regex: /\b192\.168\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u,
+            },
+            {
+              id: "rfc1918-class-b",
+              regex: /\b172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/u,
+            },
           ];
 
           const violations = [];
+
+          const changedPathsRaw = execFileSync(
+            "git",
+            ["diff", "--no-renames", "--name-only", "--diff-filter=ACMR", "-z", mergeBase, "HEAD"],
+            { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+          );
+          for (const relPath of changedPathsRaw.split("\0")) {
+            if (!relPath) continue;
+            const normalizedPath = `/${relPath}`;
+            for (const rule of forbiddenRules) {
+              if (rule.regex.test(normalizedPath)) {
+                violations.push(`<redacted-path> (path) [${rule.id}]`);
+              }
+            }
+          }
+
+          const diff = execFileSync(
+            "git",
+            ["diff", "--no-renames", "-U0", mergeBase, "HEAD"],
+            { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+          );
+
           let currentFile = "";
+          let currentLine = 0;
           for (const line of diff.split("\n")) {
             if (line.startsWith("+++ b/")) {
               currentFile = line.slice("+++ b/".length);
+              currentLine = 0;
+              continue;
+            }
+            if (line.startsWith("@@ ")) {
+              const hunkMatch = line.match(/\+(\d+)(?:,\d+)?\s+@@/u);
+              currentLine = hunkMatch ? Number.parseInt(hunkMatch[1], 10) : 0;
               continue;
             }
             if (!line.startsWith("+") || line.startsWith("+++")) {
               continue;
             }
             const addedText = line.slice(1);
-            for (const rule of forbiddenPatterns) {
-              const match = addedText.match(rule.regex);
-              if (match) {
-                violations.push(`${currentFile}: matched ${rule.label} (${match[0]})`);
+            for (const rule of forbiddenRules) {
+              if (rule.regex.test(addedText)) {
+                violations.push(`${currentFile}:${currentLine} [${rule.id}]`);
               }
             }
+            currentLine += 1;
           }
 
           if (violations.length > 0) {
-            console.error(`Privacy hygiene check FAILED (${violations.length} violation(s)):`);
+            console.error(
+              `Privacy hygiene check FAILED (${violations.length} redacted violation(s)):`,
+            );
             for (const violation of violations) {
               console.error(`  - ${violation}`);
             }
             process.exit(1);
           }
-          console.log("Privacy hygiene diff scan OK.");
+          console.log("Privacy hygiene scan OK (all changed paths and added lines clean).");
           EOF
 
       - name: Set up workspace dependencies
@@ -113,7 +162,7 @@ jobs:
       - name: Check formatting on fork-changed files
         run: |
           mapfile -d '' files < <(
-            git diff --no-renames --name-only --diff-filter=ACMR -z "$(git merge-base origin/main HEAD)" HEAD \
+            git diff --no-renames --name-only --diff-filter=ACMR -z "$(git merge-base refs/remotes/upstream/main HEAD)" HEAD \
               -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs' '*.json' '*.css' '*.md' '*.yml' '*.yaml'
           )
           if [ "${#files[@]}" -gt 0 ]; then
