@@ -7,9 +7,11 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import to.holepunch.bare.kit.Ipc
@@ -32,14 +34,43 @@ class BbHolepunchP2pModule : Module() {
   private var connectivityManager: ConnectivityManager? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private val hasSeenInitialNetwork = AtomicBoolean(false)
+  private var backgroundSuspendGraceMs: Long = DEFAULT_BACKGROUND_SUSPEND_GRACE_MS
+  private var isActivityInBackground: Boolean = false
+  private var nativeSuspended: Boolean = false
+  private var jsSuspended: Boolean = false
+  private var backgroundSuspendJob: Job? = null
+  private var backgroundTimerGeneration: Long = 0L
 
   override fun definition() = ModuleDefinition {
     Name("BbHolepunchP2p")
 
     Events("onTunnelEvent")
 
+    Constant("handlesBackgroundSuspendNatively") {
+      true
+    }
+
     Function("isAvailable") {
       hasBundledWorklet()
+    }
+
+    Function("setBackgroundSuspendGraceMs") { graceMs: Double ->
+      if (
+        !graceMs.isFinite() ||
+        graceMs < 0.0 ||
+        graceMs > MAX_BACKGROUND_SUSPEND_GRACE_MS.toDouble()
+      ) {
+        throw IllegalArgumentException(
+          "backgroundSuspendGraceMs must be a finite number in range 0..$MAX_BACKGROUND_SUSPEND_GRACE_MS"
+        )
+      }
+      synchronized(lock) {
+        backgroundSuspendGraceMs = graceMs.toLong()
+        if (backgroundSuspendJob?.isActive == true) {
+          cancelBackgroundSuspendTimerLocked()
+          scheduleBackgroundSuspendLocked()
+        }
+      }
     }
 
     Function("warmup") {
@@ -77,11 +108,22 @@ class BbHolepunchP2pModule : Module() {
           put("deviceName", deviceName.trim())
         }
       }
-      sendIpcFrame(
-        OP_START_TUNNEL,
-        tunnelId,
-        payload.toString().toByteArray(StandardCharsets.UTF_8)
-      )
+      val payloadBytes = payload.toString().toByteArray(StandardCharsets.UTF_8)
+      if (payloadBytes.size > MAX_IPC_PAYLOAD_BYTES) {
+        throw IllegalArgumentException(
+          "IPC payload length ${payloadBytes.size} exceeds $MAX_IPC_PAYLOAD_BYTES"
+        )
+      }
+      val context = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+      synchronized(lock) {
+        ensureStartedLocked(context)
+        cancelBackgroundSuspendTimerLocked()
+        if (nativeSuspended) {
+          nativeSuspended = false
+          sendIpcFrameLocked(OP_RESUME, 0, ByteArray(0))
+        }
+        sendIpcFrameLocked(OP_START_TUNNEL, tunnelId, payloadBytes)
+      }
     }
 
     Function("stopTunnel") { tunnelId: Int ->
@@ -94,7 +136,10 @@ class BbHolepunchP2pModule : Module() {
 
     Function("suspend") {
       synchronized(lock) {
+        cancelBackgroundSuspendTimerLocked()
+        nativeSuspended = false
         if (ipc != null) {
+          jsSuspended = true
           sendIpcFrameLocked(OP_SUSPEND, 0, ByteArray(0))
         }
       }
@@ -102,6 +147,9 @@ class BbHolepunchP2pModule : Module() {
 
     Function("resume") {
       synchronized(lock) {
+        cancelBackgroundSuspendTimerLocked()
+        nativeSuspended = false
+        jsSuspended = false
         if (ipc != null) {
           sendIpcFrameLocked(OP_RESUME, 0, ByteArray(0))
         }
@@ -125,8 +173,113 @@ class BbHolepunchP2pModule : Module() {
       sendIpcFrame(OP_SET_RELAY_THROUGH, 0, bytes)
     }
 
+    OnActivityEntersBackground {
+      synchronized(lock) {
+        isActivityInBackground = true
+        scheduleBackgroundSuspendLocked()
+      }
+    }
+
+    OnActivityEntersForeground {
+      val resumed = synchronized(lock) {
+        isActivityInBackground = false
+        cancelBackgroundSuspendTimerLocked()
+        if (nativeSuspended) {
+          nativeSuspended = false
+          if (ipc != null && !jsSuspended) {
+            runCatching {
+              sendIpcFrameLocked(OP_RESUME, 0, ByteArray(0))
+              true
+            }.getOrDefault(false)
+          } else {
+            false
+          }
+        } else {
+          false
+        }
+      }
+      if (resumed) {
+        runCatching {
+          sendEvent(
+            "onTunnelEvent",
+            mapOf(
+              "type" to "status",
+              "tunnelId" to 0,
+              "status" to "reconnecting"
+            )
+          )
+        }
+      }
+    }
+
     OnDestroy {
+      synchronized(lock) {
+        isActivityInBackground = false
+      }
       stopWorklet(emitFatal = false, reason = null)
+    }
+  }
+
+  private fun scheduleBackgroundSuspendLocked() {
+    val targetIpc = ipc ?: return
+    val currentScope = scope ?: return
+    if (!isActivityInBackground || nativeSuspended || jsSuspended) {
+      return
+    }
+    if (backgroundSuspendJob?.isActive == true) {
+      return
+    }
+    val graceMs = backgroundSuspendGraceMs
+    val generation = ++backgroundTimerGeneration
+    backgroundSuspendJob = currentScope.launch(Dispatchers.Default) {
+      if (graceMs > 0L) {
+        delay(graceMs)
+      }
+      executeNativeBackgroundSuspend(targetIpc, generation)
+    }
+  }
+
+  private fun cancelBackgroundSuspendTimerLocked() {
+    backgroundTimerGeneration += 1L
+    backgroundSuspendJob?.cancel()
+    backgroundSuspendJob = null
+  }
+
+  private fun executeNativeBackgroundSuspend(targetIpc: Ipc, expectedGeneration: Long) {
+    val suspendedNow = synchronized(lock) {
+      if (
+        backgroundTimerGeneration != expectedGeneration ||
+        !isActivityInBackground ||
+        ipc !== targetIpc ||
+        nativeSuspended ||
+        jsSuspended
+      ) {
+        false
+      } else {
+        backgroundSuspendJob = null
+        val sent = runCatching {
+          sendIpcFrameLocked(OP_SUSPEND, 0, ByteArray(0))
+          true
+        }.getOrDefault(false)
+        if (sent && ipc === targetIpc) {
+          nativeSuspended = true
+          true
+        } else {
+          false
+        }
+      }
+    }
+    if (suspendedNow) {
+      runCatching {
+        sendEvent(
+          "onTunnelEvent",
+          mapOf(
+            "type" to "status",
+            "tunnelId" to 0,
+            "status" to "suspended"
+          )
+        )
+      }
     }
   }
 
@@ -470,6 +623,9 @@ class BbHolepunchP2pModule : Module() {
   }
 
   private fun stopWorkletLocked() {
+    cancelBackgroundSuspendTimerLocked()
+    nativeSuspended = false
+    jsSuspended = false
     val cm = connectivityManager
     val cb = networkCallback
     connectivityManager = null
@@ -497,6 +653,8 @@ class BbHolepunchP2pModule : Module() {
     const val MAX_IPC_PAYLOAD_BYTES = 256 * 1024
     const val MAX_IPC_BUFFER_BYTES = 512 * 1024
     const val MAX_IPC_WRITE_QUEUE_FRAMES = 64
+    const val DEFAULT_BACKGROUND_SUSPEND_GRACE_MS = 15_000L
+    const val MAX_BACKGROUND_SUSPEND_GRACE_MS = 24L * 60L * 60L * 1000L
 
     val CANONICAL_KEY_REGEX = Regex("^[A-Za-z0-9_-]{43}$")
 

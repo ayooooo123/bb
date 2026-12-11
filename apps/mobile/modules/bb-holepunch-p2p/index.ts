@@ -40,6 +40,7 @@ export interface StartedP2PTunnel {
 }
 
 export interface NativeBbHolepunchP2pModule {
+  readonly handlesBackgroundSuspendNatively?: boolean;
   isAvailable(): boolean;
   warmup(): void;
   startTunnel(
@@ -54,6 +55,7 @@ export interface NativeBbHolepunchP2pModule {
   resume(): void;
   networkChanged(): void;
   setRelayThrough(relayKey: string | null): void;
+  setBackgroundSuspendGraceMs?(graceMs: number): void;
   addListener(
     eventName: "onTunnelEvent",
     listener: (event: P2PTunnelEvent) => void,
@@ -79,6 +81,22 @@ export class BbHolepunchP2pTunnelError extends Error {
 
 export function isAvailable(): boolean {
   return NativeBbHolepunchP2p?.isAvailable() ?? false;
+}
+
+export function handlesBackgroundSuspendNatively(): boolean {
+  return (
+    NativeBbHolepunchP2p?.handlesBackgroundSuspendNatively === true &&
+    NativeBbHolepunchP2p.isAvailable()
+  );
+}
+
+export function setBackgroundSuspendGraceMs(graceMs: number): void {
+  if (!Number.isFinite(graceMs) || graceMs < 0) {
+    throw new RangeError(
+      "backgroundSuspendGraceMs must be a finite non-negative number.",
+    );
+  }
+  NativeBbHolepunchP2p?.setBackgroundSuspendGraceMs?.(graceMs);
 }
 
 export function warmup(): void {

@@ -43,6 +43,8 @@ function createFakeAppState(): AppStateLike & {
 interface FakeBridgeHarness {
   bridge: BbHolepunchP2pBridge;
   available: boolean;
+  handlesBackgroundSuspendNatively: boolean;
+  configuredGraceMsCalls: number[];
   warmups: number;
   suspends: number;
   resumes: number;
@@ -56,11 +58,17 @@ interface FakeBridgeHarness {
   ) => Promise<StartedP2PTunnel>;
 }
 
-function createFakeBridge(available = true): FakeBridgeHarness {
+function createFakeBridge(
+  available = true,
+  options?: { handlesBackgroundSuspendNatively?: boolean },
+): FakeBridgeHarness {
   const listeners = new Set<(event: P2PTunnelEvent) => void>();
   let nextId = 1;
+  const handlesNatively = options?.handlesBackgroundSuspendNatively ?? false;
   const harness: FakeBridgeHarness = {
     available,
+    handlesBackgroundSuspendNatively: handlesNatively,
+    configuredGraceMsCalls: [],
     warmups: 0,
     suspends: 0,
     resumes: 0,
@@ -80,6 +88,12 @@ function createFakeBridge(available = true): FakeBridgeHarness {
     }),
     bridge: {
       isAvailable: () => harness.available,
+      get handlesBackgroundSuspendNatively() {
+        return harness.handlesBackgroundSuspendNatively;
+      },
+      setBackgroundSuspendGraceMs(graceMs) {
+        harness.configuredGraceMsCalls.push(graceMs);
+      },
       warmup() {
         harness.warmups += 1;
       },
@@ -253,6 +267,83 @@ describe("MobileP2PTunnelController", () => {
 
     controller.dispose();
     expect(appState.listenerCount()).toBe(0);
+  });
+
+  it("defers the background grace timer to native Kotlin, tracks native suspend status events, and calls resume idempotently on foreground", async () => {
+    const fake = createFakeBridge(true, {
+      handlesBackgroundSuspendNatively: true,
+    });
+    const appState = createFakeAppState();
+    const controller = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+      appState,
+      suspendGraceMs: 12_000,
+    });
+
+    expect(fake.configuredGraceMsCalls).toEqual([12_000]);
+
+    appState.emit("active");
+    expect(fake.resumes).toBe(0);
+
+    await controller.ensureTunnel({ serverPublicKey: SAMPLE_SERVER_KEY });
+    expect(fake.configuredGraceMsCalls).toEqual([12_000]);
+
+    appState.emit("background");
+    vi.advanceTimersByTime(BACKGROUND_SUSPEND_GRACE_MS * 3);
+    expect(fake.suspends).toBe(0);
+    expect(controller.isSuspended).toBe(false);
+
+    fake.emitEvent({
+      type: "status",
+      tunnelId: 0,
+      status: "suspended",
+    });
+    expect(controller.isSuspended).toBe(true);
+
+    fake.emitEvent({
+      type: "status",
+      tunnelId: 0,
+      status: "reconnecting",
+    });
+    expect(controller.isSuspended).toBe(false);
+
+    appState.emit("active");
+    expect(fake.resumes).toBe(1);
+    expect(controller.isSuspended).toBe(false);
+
+    appState.emit("background");
+    vi.advanceTimersByTime(BACKGROUND_SUSPEND_GRACE_MS * 2);
+    expect(fake.suspends).toBe(0);
+    appState.emit("active");
+    expect(fake.resumes).toBe(2);
+
+    controller.suspend();
+    controller.suspend();
+    expect(fake.suspends).toBe(1);
+    expect(controller.isSuspended).toBe(true);
+
+    controller.resume();
+    expect(fake.resumes).toBe(3);
+    expect(controller.isSuspended).toBe(false);
+
+    controller.dispose();
+    expect(appState.listenerCount()).toBe(0);
+  });
+
+  it("rejects negative or non-finite suspendGraceMs", () => {
+    const fake = createFakeBridge(true);
+    expect(() =>
+      createMobileP2PTunnelController({
+        bridge: fake.bridge,
+        suspendGraceMs: -1,
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      createMobileP2PTunnelController({
+        bridge: fake.bridge,
+        suspendGraceMs: Number.NaN,
+      }),
+    ).toThrow(RangeError);
   });
 
   it("handles fatal worklet termination, cancels in-flight starts on stopTunnelForPeer, and recovers cleanly", async () => {

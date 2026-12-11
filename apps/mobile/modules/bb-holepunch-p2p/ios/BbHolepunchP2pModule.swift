@@ -4,6 +4,9 @@ public class BbHolepunchP2pModule: Module {
   public func definition() -> ModuleDefinition {
     Name("BbHolepunchP2p")
     Events("onTunnelEvent")
+    Constant("handlesBackgroundSuspendNatively") {
+      return false
+    }
 
     Function("isAvailable") { () -> Bool in
       return false
@@ -16,5 +19,6 @@ public class BbHolepunchP2pModule: Module {
     Function("resume") {}
     Function("networkChanged") {}
     Function("setRelayThrough") { (_: String?) in }
+    Function("setBackgroundSuspendGraceMs") { (_: Double) in }
   }
 }

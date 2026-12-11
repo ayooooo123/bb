@@ -43,6 +43,8 @@ export interface StartedP2PTunnel {
 
 export interface BbHolepunchP2pBridge {
   isAvailable(): boolean;
+  readonly handlesBackgroundSuspendNatively?: boolean;
+  setBackgroundSuspendGraceMs?(graceMs: number): void;
   warmup(): void;
   startTunnel(input: StartP2PTunnelInput): Promise<StartedP2PTunnel>;
   stopTunnel(tunnelId: number): void;

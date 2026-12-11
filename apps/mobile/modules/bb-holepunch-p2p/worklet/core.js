@@ -2474,12 +2474,15 @@ function createWorkletEngine(options) {
       suspendEpoch += 1;
       desiredSuspended = true;
       for (const state of Array.from(tunnels.values())) {
-        clearTunnelTimers(state);
+        if (state.reconnectTimer !== null) {
+          clearTimeout(state.reconnectTimer);
+          state.reconnectTimer = null;
+        }
       }
       void runLifecycle(async () => {
         if (!desiredSuspended || engineDestroyed) return;
-        saveDhtNodes();
         if (!dhtSuspended) {
+          saveDhtNodes();
           dhtSuspended = true;
           for (const state of Array.from(tunnels.values())) {
             clearTunnelTimers(state);
@@ -2510,21 +2513,24 @@ function createWorkletEngine(options) {
           }
           reconnectActiveTunnels();
         } else {
-          if (typeof dht.refresh === "function") {
-            try {
-              dht.refresh();
-            } catch {
-              void 0;
-            }
-          }
+          let needsDial = false;
           for (const state of Array.from(tunnels.values())) {
             if (
               !state.stopped &&
               (state.authenticatedOnce || state.pendingStart) &&
+              state.activeDialId === 0 &&
               (!state.tcpMux || !state.tcpMux.isOpened)
             ) {
+              needsDial = true;
               state.reconnectAttempts = 0;
               void dialTunnel(state);
+            }
+          }
+          if (needsDial && typeof dht.refresh === "function") {
+            try {
+              dht.refresh();
+            } catch {
+              void 0;
             }
           }
         }

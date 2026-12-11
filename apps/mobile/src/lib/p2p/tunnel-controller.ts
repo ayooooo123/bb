@@ -219,15 +219,24 @@ export class MobileP2PTunnelController {
   private readonly eventSubscription: { remove(): void };
   private appStateSubscription: { remove(): void } | null = null;
   private backgroundTimer: ReturnType<typeof setTimeout> | null = null;
+  private nativeGraceSynced = false;
   private warmedUp = false;
   private suspended = false;
   private disposed = false;
 
   constructor(deps: MobileP2PTunnelControllerDeps) {
     this.bridge = deps.bridge;
-    this.suspendGraceMs = deps.suspendGraceMs ?? BACKGROUND_SUSPEND_GRACE_MS;
+    const graceMs = deps.suspendGraceMs ?? BACKGROUND_SUSPEND_GRACE_MS;
+    if (!Number.isFinite(graceMs) || graceMs < 0) {
+      throw new RangeError(
+        "suspendGraceMs must be a finite non-negative number.",
+      );
+    }
+    this.suspendGraceMs = graceMs;
     this.onTunnelClosedCallback = deps.onTunnelClosed;
     this.onNetworkChanged = deps.onNetworkChanged;
+
+    this.syncNativeBackgroundSuspendGrace();
 
     this.eventSubscription = this.bridge.onTunnelEvent((event) => {
       this.handleNativeEvent(event);
@@ -250,6 +259,7 @@ export class MobileP2PTunnelController {
     if (this.disposed || this.warmedUp || !this.bridge.isAvailable()) {
       return;
     }
+    this.syncNativeBackgroundSuspendGrace();
     this.warmedUp = true;
     this.bridge.warmup();
   }
@@ -443,7 +453,11 @@ export class MobileP2PTunnelController {
         this.scheduleBackgroundSuspend();
       } else if (state === "active") {
         this.clearBackgroundTimer();
-        if (this.suspended) {
+        if (
+          this.suspended ||
+          (this.isBackgroundSuspendManagedNatively() &&
+            (this.warmedUp || this.activeByPeer.size > 0))
+        ) {
           this.suspended = false;
           this.bridge.resume();
         }
@@ -476,8 +490,25 @@ export class MobileP2PTunnelController {
     }
   }
 
+  private isBackgroundSuspendManagedNatively(): boolean {
+    return this.bridge.handlesBackgroundSuspendNatively === true;
+  }
+
+  private syncNativeBackgroundSuspendGrace(): void {
+    if (this.nativeGraceSynced || !this.isBackgroundSuspendManagedNatively()) {
+      return;
+    }
+    this.bridge.setBackgroundSuspendGraceMs?.(this.suspendGraceMs);
+    this.nativeGraceSynced = true;
+  }
+
   private scheduleBackgroundSuspend(): void {
-    if (this.disposed || this.suspended || this.backgroundTimer !== null) {
+    if (
+      this.disposed ||
+      this.suspended ||
+      this.backgroundTimer !== null ||
+      this.isBackgroundSuspendManagedNatively()
+    ) {
       return;
     }
     if (!this.warmedUp && this.activeByPeer.size === 0) {
@@ -505,7 +536,21 @@ export class MobileP2PTunnelController {
       this.onNetworkChanged?.();
       return;
     }
+    if (event.type === "status" && event.status === "suspended") {
+      this.clearBackgroundTimer();
+      this.suspended = true;
+      return;
+    }
+    if (
+      event.type === "status" &&
+      event.tunnelId === 0 &&
+      event.status === "reconnecting"
+    ) {
+      this.suspended = false;
+      return;
+    }
     if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
+      this.clearBackgroundTimer();
       this.warmedUp = false;
       this.suspended = false;
       for (const entry of this.inflightByPeer.values()) {
@@ -531,6 +576,7 @@ export class MobileP2PTunnelController {
       typeof event.port === "number" &&
       event.port > 0
     ) {
+      this.suspended = false;
       const peerKey = this.peerByTunnelId.get(event.tunnelId);
       if (peerKey !== undefined) {
         const existing = this.activeByPeer.get(peerKey);

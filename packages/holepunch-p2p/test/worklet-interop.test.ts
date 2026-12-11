@@ -864,4 +864,107 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     });
     expect(res.status).toBe(200);
   });
+
+  it("handles duplicate OP_SUSPEND and back-to-back OP_RESUME idempotently without double-dialing", async () => {
+    const core = loadWorkletCoreWithoutGlobalProcess();
+    const tmpRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "bb-worklet-idempotent-"),
+    );
+    const serverDataDir = path.join(tmpRoot, "server");
+    const mobileDataDir = path.join(tmpRoot, "mobile");
+    fs.mkdirSync(serverDataDir, { recursive: true });
+    fs.mkdirSync(mobileDataDir, { recursive: true });
+    cleanups.push(async () => {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    const dhtNet = await LocalDhtNetwork.create();
+    cleanups.push(() => dhtNet.destroy());
+
+    const backend = await startBackendServer();
+    cleanups.push(() => backend.close());
+
+    const p2pServer = new HolepunchP2PServer({
+      dataDir: serverDataDir,
+      targetPort: backend.port,
+      bootstrap: [dhtNet.bootstrapAddr],
+      dhtHost: "127.0.0.1",
+      heartbeatIntervalMs: 60_000,
+    });
+    await p2pServer.start();
+    cleanups.push(() => p2pServer.stop());
+
+    const worklet = createWorkletIpcHarness(core, mobileDataDir, [
+      dhtNet.bootstrapAddr,
+    ]);
+    cleanups.push(() => worklet.destroy());
+
+    worklet.sendCommand(core.OP_WARMUP, 0);
+    await worklet.waitForEvent((evt) => evt.op === core.EVT_WORKLET_READY);
+
+    const offer = p2pServer.createPairingOffer({
+      deviceName: "Idempotent Pixel",
+    });
+
+    worklet.sendCommand(core.OP_START_TUNNEL, 1, {
+      serverPublicKey: p2pServer.publicKeyB64Url,
+      pairingSecret: offer.token.secret,
+      localPort: 0,
+      deviceName: "Idempotent Pixel",
+    });
+    const initialReady = await worklet.waitForEvent(
+      (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
+    );
+    const port = Number(initialReady.body.port);
+    const token = String(initialReady.body.loopbackToken ?? "");
+
+    const beforeDoubleSuspend = worklet.cursor();
+    worklet.sendCommand(core.OP_SUSPEND, 0);
+    worklet.sendCommand(core.OP_SUSPEND, 0);
+    await worklet.waitForEvent(
+      (evt) =>
+        evt.tunnelId === 1 &&
+        evt.op === core.EVT_TUNNEL_STATUS &&
+        evt.body.status === "suspended",
+      beforeDoubleSuspend,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    const suspendedEvents = worklet.events
+      .slice(beforeDoubleSuspend)
+      .filter(
+        (evt) =>
+          evt.tunnelId === 1 &&
+          evt.op === core.EVT_TUNNEL_STATUS &&
+          evt.body.status === "suspended",
+      );
+    expect(suspendedEvents).toHaveLength(1);
+
+    const beforeDoubleResume = worklet.cursor();
+    worklet.sendCommand(core.OP_RESUME, 0);
+    worklet.sendCommand(core.OP_RESUME, 0);
+    await worklet.waitForEvent(
+      (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
+      beforeDoubleResume,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    const readyAfterDoubleResume = worklet.events
+      .slice(beforeDoubleResume)
+      .filter((evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY);
+    expect(readyAfterDoubleResume).toHaveLength(1);
+
+    const beforeThirdResume = worklet.cursor();
+    worklet.sendCommand(core.OP_RESUME, 0);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const readyAfterThirdResume = worklet.events
+      .slice(beforeThirdResume)
+      .filter((evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY);
+    expect(readyAfterThirdResume).toHaveLength(0);
+
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { [core.LOOPBACK_TOKEN_HEADER]: token },
+    });
+    expect(res.status).toBe(200);
+  });
 });
