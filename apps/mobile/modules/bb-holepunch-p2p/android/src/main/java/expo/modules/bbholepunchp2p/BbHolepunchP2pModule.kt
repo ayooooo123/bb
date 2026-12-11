@@ -1,11 +1,14 @@
 package expo.modules.bbholepunchp2p
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -24,6 +27,8 @@ import to.holepunch.bare.kit.Worklet
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -65,28 +70,26 @@ class BbHolepunchP2pModule : Module() {
         CancellableTimer { job.cancel() }
       },
       callbacks = object : BackgroundSuspendCallbacks {
-        override fun sendSuspend(workletGeneration: Long): Boolean {
+        override fun sendSuspend(workletGeneration: Long, lifecycleSeq: Long): Boolean {
           if (backgroundSuspendCoordinator.currentWorkletGeneration != workletGeneration || ipc == null) {
             return false
           }
+          val payload = encodeLifecycleSeqPayload(lifecycleSeq)
           return runCatching {
-            sendIpcFrameLocked(OP_SUSPEND, 0, ByteArray(0))
+            sendIpcFrameLocked(OP_SUSPEND, 0, payload)
             backgroundSuspendCoordinator.currentWorkletGeneration == workletGeneration && ipc != null
           }.getOrDefault(false)
         }
 
-        override fun sendResume(workletGeneration: Long): Boolean {
+        override fun sendResume(workletGeneration: Long, lifecycleSeq: Long): Boolean {
           if (backgroundSuspendCoordinator.currentWorkletGeneration != workletGeneration || ipc == null) {
             return false
           }
+          val payload = encodeLifecycleSeqPayload(lifecycleSeq)
           return runCatching {
-            sendIpcFrameLocked(OP_RESUME, 0, ByteArray(0))
+            sendIpcFrameLocked(OP_RESUME, 0, payload)
             backgroundSuspendCoordinator.currentWorkletGeneration == workletGeneration && ipc != null
           }.getOrDefault(false)
-        }
-
-        override fun emitLifecycleEvent(event: LifecycleEvent) {
-          emitEngineLifecycleEvent(event)
         }
       }
     )
@@ -103,9 +106,7 @@ class BbHolepunchP2pModule : Module() {
     OnCreate {
       val context = appContext.reactContext
       if (context != null) {
-        synchronized(lock) {
-          registerActivityLifecycleCallbacksLocked(context.applicationContext)
-        }
+        ensureActivityLifecycleRegistered(context)
       }
     }
 
@@ -120,13 +121,10 @@ class BbHolepunchP2pModule : Module() {
     Function("warmup") {
       val context = appContext.reactContext
       if (context != null && hasBundledWorklet()) {
-        val lifecycleEvent = synchronized(lock) {
-          val event = ensureStartedLocked(context)
+        ensureActivityLifecycleRegistered(context)
+        synchronized(lock) {
+          ensureStartedLocked(context)
           sendIpcFrameLocked(OP_WARMUP, 0, ByteArray(0))
-          event
-        }
-        if (lifecycleEvent != null) {
-          emitEngineLifecycleEvent(lifecycleEvent)
         }
       }
     }
@@ -163,13 +161,11 @@ class BbHolepunchP2pModule : Module() {
         )
       }
       val context = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
-      val lifecycleEvent = synchronized(lock) {
-        val event = ensureStartedLocked(context)
+      ensureActivityLifecycleRegistered(context)
+      synchronized(lock) {
+        ensureStartedLocked(context)
+        backgroundSuspendCoordinator.enforceBackgroundDeadlineBeforeStartLocked()
         sendIpcFrameLocked(OP_START_TUNNEL, tunnelId, payloadBytes)
-        event
-      }
-      if (lifecycleEvent != null) {
-        emitEngineLifecycleEvent(lifecycleEvent)
       }
     }
 
@@ -214,49 +210,89 @@ class BbHolepunchP2pModule : Module() {
     }
   }
 
+  private fun encodeLifecycleSeqPayload(lifecycleSeq: Long): ByteArray {
+    return JSONObject()
+      .put("lifecycleSeq", lifecycleSeq)
+      .toString()
+      .toByteArray(StandardCharsets.UTF_8)
+  }
+
+  private fun isProcessInForeground(): Boolean {
+    return runCatching {
+      val info = ActivityManager.RunningAppProcessInfo()
+      ActivityManager.getMyMemoryState(info)
+      info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }.getOrDefault(false)
+  }
+
   private fun isActivityCurrentlyStarted(activity: Activity): Boolean {
     if (activity.isFinishing || activity.isDestroyed) {
       return false
     }
-    val lifecycleOwner = activity as? LifecycleOwner
-    if (lifecycleOwner != null) {
+    val lifecycleOwner = activity as? LifecycleOwner ?: return true
+    if (Looper.myLooper() == Looper.getMainLooper()) {
       return lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
     }
-    return true
+    val latch = CountDownLatch(1)
+    var started = false
+    Handler(Looper.getMainLooper()).post {
+      started = !activity.isFinishing &&
+        !activity.isDestroyed &&
+        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+      latch.countDown()
+    }
+    val completed = runCatching {
+      latch.await(MAIN_THREAD_VISIBILITY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }.getOrDefault(false)
+    return if (completed) started else isProcessInForeground()
   }
 
-  private fun registerActivityLifecycleCallbacksLocked(appContext: Context) {
-    if (activityLifecycleCallbacks != null) return
-    val app = appContext.applicationContext as? Application ?: return
-    val currentActivity = this.appContext.currentActivity
-    if (currentActivity != null && isActivityCurrentlyStarted(currentActivity)) {
-      backgroundSuspendCoordinator.seedStartedActivity(System.identityHashCode(currentActivity))
-    }
-    val callbacks = object : Application.ActivityLifecycleCallbacks {
-      override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-
-      override fun onActivityStarted(activity: Activity) {
-        backgroundSuspendCoordinator.onActivityStarted(System.identityHashCode(activity))
+  private fun resolveInitialVisibility(): Pair<Int?, Boolean> {
+    val currentActivity = appContext.currentActivity
+    if (currentActivity != null) {
+      return if (isActivityCurrentlyStarted(currentActivity)) {
+        System.identityHashCode(currentActivity) to true
+      } else {
+        null to false
       }
-
-      override fun onActivityResumed(activity: Activity) = Unit
-
-      override fun onActivityPaused(activity: Activity) = Unit
-
-      override fun onActivityStopped(activity: Activity) {
-        backgroundSuspendCoordinator.onActivityStopped(
-          System.identityHashCode(activity),
-          activity.isChangingConfigurations
-        )
-      }
-
-      override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-
-      override fun onActivityDestroyed(activity: Activity) = Unit
     }
-    app.registerActivityLifecycleCallbacks(callbacks)
-    registeredApplication = app
-    activityLifecycleCallbacks = callbacks
+    return null to isProcessInForeground()
+  }
+
+  private fun ensureActivityLifecycleRegistered(context: Context) {
+    val alreadyRegistered = synchronized(lock) { activityLifecycleCallbacks != null }
+    if (alreadyRegistered) return
+    val app = context.applicationContext as? Application ?: return
+    val (startedActivityId, initiallyForeground) = resolveInitialVisibility()
+    synchronized(lock) {
+      if (activityLifecycleCallbacks != null) return
+      backgroundSuspendCoordinator.seedInitialVisibility(startedActivityId, initiallyForeground)
+      val callbacks = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+
+        override fun onActivityStarted(activity: Activity) {
+          backgroundSuspendCoordinator.onActivityStarted(System.identityHashCode(activity))
+        }
+
+        override fun onActivityResumed(activity: Activity) = Unit
+
+        override fun onActivityPaused(activity: Activity) = Unit
+
+        override fun onActivityStopped(activity: Activity) {
+          backgroundSuspendCoordinator.onActivityStopped(
+            System.identityHashCode(activity),
+            activity.isChangingConfigurations
+          )
+        }
+
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+        override fun onActivityDestroyed(activity: Activity) = Unit
+      }
+      app.registerActivityLifecycleCallbacks(callbacks)
+      registeredApplication = app
+      activityLifecycleCallbacks = callbacks
+    }
   }
 
   private fun unregisterActivityLifecycleCallbacks() {
@@ -273,21 +309,6 @@ class BbHolepunchP2pModule : Module() {
     }
   }
 
-  private fun emitEngineLifecycleEvent(event: LifecycleEvent) {
-    runCatching {
-      sendEvent(
-        "onTunnelEvent",
-        mapOf(
-          "type" to "status",
-          "tunnelId" to 0,
-          "status" to event.status,
-          "lifecycleSeq" to event.lifecycleSeq.toDouble(),
-          "workletGeneration" to event.workletGeneration.toDouble()
-        )
-      )
-    }
-  }
-
   private fun hasBundledWorklet(): Boolean {
     val context = appContext.reactContext ?: return false
     return try {
@@ -297,10 +318,9 @@ class BbHolepunchP2pModule : Module() {
     }
   }
 
-  private fun ensureStartedLocked(context: Context): LifecycleEvent? {
+  private fun ensureStartedLocked(context: Context) {
+    if (ipc != null) return
     val app = context.applicationContext
-    registerActivityLifecycleCallbacksLocked(app)
-    if (ipc != null) return null
     val bundle = app.assets.open(BUNDLE_ASSET_NAME).use { it.readBytes() }
     val kit = Worklet(app)
     val channel = try {
@@ -323,20 +343,19 @@ class BbHolepunchP2pModule : Module() {
     scope = newScope
     writeQueue = queue
     registerNetworkCallbackLocked(app)
-    val (_, lifecycleEvent) = backgroundSuspendCoordinator.onWorkletStartedLocked()
+    val workletGeneration = backgroundSuspendCoordinator.onWorkletStartedLocked()
     newScope.launch {
       try {
         for (frame in queue) {
           channel.write(frame)
         }
       } catch (_: Throwable) {
-        handleWorkletTerminated(channel, "worklet_ipc_write_failed")
+        handleWorkletTerminated(channel, workletGeneration, "worklet_ipc_write_failed")
       }
     }
     newScope.launch {
-      readIpcLoop(channel)
+      readIpcLoop(channel, workletGeneration)
     }
-    return lifecycleEvent
   }
 
   private fun registerNetworkCallbackLocked(app: Context) {
@@ -379,13 +398,10 @@ class BbHolepunchP2pModule : Module() {
       )
     }
     val context = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
-    val lifecycleEvent = synchronized(lock) {
-      val event = ensureStartedLocked(context)
+    ensureActivityLifecycleRegistered(context)
+    synchronized(lock) {
+      ensureStartedLocked(context)
       sendIpcFrameLocked(op, tunnelId, payload)
-      event
-    }
-    if (lifecycleEvent != null) {
-      emitEngineLifecycleEvent(lifecycleEvent)
     }
   }
 
@@ -405,7 +421,7 @@ class BbHolepunchP2pModule : Module() {
     if (!offered.isSuccess) {
       val currentIpc = ipc
       if (currentIpc != null) {
-        val stopSeq = stopWorkletLocked()
+        val (stoppedGen, stopSeq) = stopWorkletLocked()
         runCatching {
           sendEvent(
             "onTunnelEvent",
@@ -416,6 +432,9 @@ class BbHolepunchP2pModule : Module() {
               put("code", "ipc_backpressure_overflow")
               put("message", "P2P worklet IPC write queue overflowed; worklet restarted.")
               put("fatal", true)
+              if (stoppedGen > 0L) {
+                put("workletGeneration", stoppedGen.toDouble())
+              }
               if (stopSeq != null) {
                 put("lifecycleSeq", stopSeq.toDouble())
               }
@@ -427,7 +446,7 @@ class BbHolepunchP2pModule : Module() {
     }
   }
 
-  private suspend fun readIpcLoop(channel: Ipc) {
+  private suspend fun readIpcLoop(channel: Ipc, workletGeneration: Long) {
     var acc = ByteArray(16 * 1024)
     var readPos = 0
     var writePos = 0
@@ -473,7 +492,7 @@ class BbHolepunchP2pModule : Module() {
           val payloadStart = readPos + IPC_HEADER_BYTES
           val payload = acc.copyOfRange(payloadStart, payloadStart + payloadLen)
           readPos = payloadStart + payloadLen
-          dispatchEvent(channel, op, tunnelId, payload)
+          dispatchEvent(channel, workletGeneration, op, tunnelId, payload)
         }
         if (readPos == writePos) {
           readPos = 0
@@ -485,7 +504,7 @@ class BbHolepunchP2pModule : Module() {
       failureCode = "worklet_ipc_read_failed"
     } finally {
       if (failureCode != null) {
-        handleWorkletTerminated(channel, failureCode)
+        handleWorkletTerminated(channel, workletGeneration, failureCode)
       }
     }
   }
@@ -508,14 +527,20 @@ class BbHolepunchP2pModule : Module() {
     return PUBLIC_ERROR_MESSAGES[code] ?: DEFAULT_TUNNEL_ERROR_MESSAGE
   }
 
-  private fun dispatchEvent(channel: Ipc, op: Byte, tunnelId: Int, payload: ByteArray) {
+  private fun dispatchEvent(
+    channel: Ipc,
+    workletGeneration: Long,
+    op: Byte,
+    tunnelId: Int,
+    payload: ByteArray
+  ) {
     val json = parseJsonObject(payload)
     if (op == EVT_WORKLET_FATAL) {
       val code = sanitizePublicErrorCode(json?.optString("code", ""), "worklet_fatal")
       val message = publicMessageForCode(code)
       val stopResult = synchronized(lock) {
         if (ipc === channel) {
-          true to stopWorkletLocked()
+          true to stopWorkletLocked().second
         } else {
           false to null
         }
@@ -531,6 +556,7 @@ class BbHolepunchP2pModule : Module() {
               put("code", code)
               put("message", message)
               put("fatal", true)
+              put("workletGeneration", workletGeneration.toDouble())
               stopResult.second?.let { put("lifecycleSeq", it.toDouble()) }
             }
           )
@@ -544,6 +570,7 @@ class BbHolepunchP2pModule : Module() {
         "type" to "ready",
         "tunnelId" to tunnelId,
         "status" to (json?.optString("status", "ready") ?: "ready"),
+        "workletGeneration" to workletGeneration.toDouble(),
         "port" to (json?.optInt("port", 0) ?: 0),
         "clientPublicKey" to (json?.optString("clientPublicKey", "") ?: ""),
         "deviceId" to (json?.optString("deviceId", "") ?: ""),
@@ -552,9 +579,16 @@ class BbHolepunchP2pModule : Module() {
       EVT_TUNNEL_STATUS -> mutableMapOf<String, Any?>(
         "type" to "status",
         "tunnelId" to tunnelId,
-        "status" to (json?.optString("status", "closed") ?: "closed")
+        "status" to (json?.optString("status", "closed") ?: "closed"),
+        "workletGeneration" to workletGeneration.toDouble()
       ).apply {
         if (json != null) {
+          if (json.has("lifecycleSeq")) {
+            val seq = json.optLong("lifecycleSeq", 0L)
+            if (seq > 0L) {
+              put("lifecycleSeq", seq.toDouble())
+            }
+          }
           if (json.has("port")) put("port", json.optInt("port", 0))
           if (json.has("clientPublicKey")) put("clientPublicKey", json.optString("clientPublicKey", ""))
           if (json.has("code")) {
@@ -575,6 +609,7 @@ class BbHolepunchP2pModule : Module() {
           "type" to "error",
           "tunnelId" to tunnelId,
           "status" to "error",
+          "workletGeneration" to workletGeneration.toDouble(),
           "code" to code,
           "message" to publicMessageForCode(code)
         ).apply {
@@ -587,18 +622,21 @@ class BbHolepunchP2pModule : Module() {
         "type" to "worklet-ready",
         "tunnelId" to 0,
         "status" to "ready",
+        "workletGeneration" to workletGeneration.toDouble(),
         "clientPublicKey" to (json?.optString("clientPublicKey", "") ?: "")
       )
       else -> return
     }
-    sendEvent("onTunnelEvent", event)
+    runCatching {
+      sendEvent("onTunnelEvent", event)
+    }
   }
 
-  private fun handleWorkletTerminated(channel: Ipc, code: String) {
+  private fun handleWorkletTerminated(channel: Ipc, workletGeneration: Long, code: String) {
     val safeCode = sanitizePublicErrorCode(code, "worklet_terminated")
     val stopResult = synchronized(lock) {
       if (ipc === channel) {
-        true to stopWorkletLocked()
+        true to stopWorkletLocked().second
       } else {
         false to null
       }
@@ -614,6 +652,7 @@ class BbHolepunchP2pModule : Module() {
             put("code", safeCode)
             put("message", publicMessageForCode(safeCode))
             put("fatal", true)
+            put("workletGeneration", workletGeneration.toDouble())
             stopResult.second?.let { put("lifecycleSeq", it.toDouble()) }
           }
         )
@@ -622,12 +661,12 @@ class BbHolepunchP2pModule : Module() {
   }
 
   private fun stopWorklet(emitFatal: Boolean, reason: String?) {
-    val stopResult = synchronized(lock) {
+    val stopInfo = synchronized(lock) {
       val active = ipc != null || worklet != null
-      val stopSeq = stopWorkletLocked()
-      active to stopSeq
+      val (stoppedGen, stopSeq) = stopWorkletLocked()
+      Triple(active, stoppedGen, stopSeq)
     }
-    if (emitFatal && stopResult.first && reason != null) {
+    if (emitFatal && stopInfo.first && reason != null) {
       runCatching {
         sendEvent(
           "onTunnelEvent",
@@ -638,14 +677,17 @@ class BbHolepunchP2pModule : Module() {
             put("code", "worklet_terminated")
             put("message", reason)
             put("fatal", true)
-            stopResult.second?.let { put("lifecycleSeq", it.toDouble()) }
+            if (stopInfo.second > 0L) {
+              put("workletGeneration", stopInfo.second.toDouble())
+            }
+            stopInfo.third?.let { put("lifecycleSeq", it.toDouble()) }
           }
         )
       }
     }
   }
 
-  private fun stopWorkletLocked(): Long? {
+  private fun stopWorkletLocked(): Pair<Long, Long?> {
     val stoppedGen = backgroundSuspendCoordinator.currentWorkletGeneration
     val stopSeq = if (stoppedGen != 0L) {
       backgroundSuspendCoordinator.onWorkletStoppedLocked(stoppedGen)
@@ -671,7 +713,7 @@ class BbHolepunchP2pModule : Module() {
     runCatching { currentWorklet?.terminate() }
     runCatching { currentWorklet?.close() }
     currentScope?.cancel()
-    return stopSeq
+    return stoppedGen to stopSeq
   }
 
   private companion object {
@@ -680,6 +722,7 @@ class BbHolepunchP2pModule : Module() {
     const val MAX_IPC_PAYLOAD_BYTES = 256 * 1024
     const val MAX_IPC_BUFFER_BYTES = 512 * 1024
     const val MAX_IPC_WRITE_QUEUE_FRAMES = 64
+    const val MAIN_THREAD_VISIBILITY_TIMEOUT_MS = 500L
 
     val CANONICAL_KEY_REGEX = Regex("^[A-Za-z0-9_-]{43}$")
 

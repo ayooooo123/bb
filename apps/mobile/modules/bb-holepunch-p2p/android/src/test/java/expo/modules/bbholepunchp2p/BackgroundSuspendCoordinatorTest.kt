@@ -49,29 +49,26 @@ class BackgroundSuspendCoordinatorTest {
     }
   }
 
+  private data class LifecycleCommand(val workletGeneration: Long, val lifecycleSeq: Long)
+
   private class RecordingCallbacks : BackgroundSuspendCallbacks {
-    val suspendCalls = mutableListOf<Long>()
-    val resumeCalls = mutableListOf<Long>()
-    val emittedEvents = mutableListOf<LifecycleEvent>()
+    val suspendCalls = mutableListOf<LifecycleCommand>()
+    val resumeCalls = mutableListOf<LifecycleCommand>()
     var suspendResult: Boolean = true
     var resumeResult: Boolean = true
 
-    override fun sendSuspend(workletGeneration: Long): Boolean {
-      suspendCalls.add(workletGeneration)
+    override fun sendSuspend(workletGeneration: Long, lifecycleSeq: Long): Boolean {
+      suspendCalls.add(LifecycleCommand(workletGeneration, lifecycleSeq))
       return suspendResult
     }
 
-    override fun sendResume(workletGeneration: Long): Boolean {
-      resumeCalls.add(workletGeneration)
+    override fun sendResume(workletGeneration: Long, lifecycleSeq: Long): Boolean {
+      resumeCalls.add(LifecycleCommand(workletGeneration, lifecycleSeq))
       return resumeResult
-    }
-
-    override fun emitLifecycleEvent(event: LifecycleEvent) {
-      emittedEvents.add(event)
     }
   }
 
-  private class Harness {
+  private class Harness(configChangeFallbackMs: Long = BackgroundSuspendCoordinator.DEFAULT_CONFIG_CHANGE_FALLBACK_MS) {
     val lock = Any()
     val clock = FakeClock(1_000L)
     val scheduler = FakeScheduler(clock)
@@ -80,21 +77,20 @@ class BackgroundSuspendCoordinatorTest {
       lock = lock,
       clock = clock,
       scheduler = scheduler,
-      callbacks = callbacks
+      callbacks = callbacks,
+      configChangeFallbackMs = configChangeFallbackMs
     )
 
-    fun startWorklet(): Long {
-      val (gen, event) = synchronized(lock) {
-        coordinator.onWorkletStartedLocked()
-      }
-      if (event != null) {
-        callbacks.emitLifecycleEvent(event)
-      }
-      return gen
+    fun startWorklet(): Long = synchronized(lock) {
+      coordinator.onWorkletStartedLocked()
     }
 
     fun stopWorklet(gen: Long): Long? = synchronized(lock) {
       coordinator.onWorkletStoppedLocked(gen)
+    }
+
+    fun enforceDeadlineBeforeStart() = synchronized(lock) {
+      coordinator.enforceBackgroundDeadlineBeforeStartLocked()
     }
   }
 
@@ -120,12 +116,8 @@ class BackgroundSuspendCoordinatorTest {
     assertEquals(0, h.callbacks.suspendCalls.size)
 
     h.scheduler.advanceTimeAndRunDue(1L)
-    assertEquals(listOf(1L), h.callbacks.suspendCalls)
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
     assertTrue(h.coordinator.isNativeSuspended)
-    assertEquals(
-      listOf(LifecycleEvent("suspended", 1L, 1L)),
-      h.callbacks.emittedEvents
-    )
 
     // Worklet crashes and restarts while still backgrounded past deadline -> suspends immediately.
     val stopSeq = h.stopWorklet(gen1)
@@ -133,13 +125,64 @@ class BackgroundSuspendCoordinatorTest {
     h.clock.advanceBy(5_000L)
     val gen2 = h.startWorklet()
     assertEquals(2L, gen2)
-    assertEquals(listOf(1L, 2L), h.callbacks.suspendCalls)
+    assertEquals(
+      listOf(LifecycleCommand(1L, 1L), LifecycleCommand(2L, 3L)),
+      h.callbacks.suspendCalls
+    )
     assertTrue(h.coordinator.isNativeSuspended)
     assertEquals(0, h.scheduler.activeEntries().size)
-    assertEquals(
-      LifecycleEvent("suspended", 3L, 2L),
-      h.callbacks.emittedEvents.last()
-    )
+  }
+
+  @Test
+  fun coldAttachWhileAlreadyBackgroundedArmsDeadlineAndEnforcesExpiryOnStart() {
+    val h = Harness()
+    h.coordinator.seedInitialVisibility(startedActivityId = null, initiallyForeground = false)
+    assertTrue(h.coordinator.isInBackground)
+    assertEquals(0, h.scheduler.activeEntries().size)
+
+    // First worklet attaches 5s after cold-attach background seed -> arms for remaining 10s.
+    h.clock.advanceBy(5_000L)
+    val gen = h.startWorklet()
+    assertEquals(1L, gen)
+    assertEquals(1, h.scheduler.activeEntries().size)
+    assertEquals(10_000L, h.scheduler.activeEntries().single().delayMs)
+
+    // Simulate overdue deadline before timer coroutine runs when startTunnel arrives.
+    h.clock.advanceBy(10_000L)
+    h.enforceDeadlineBeforeStart()
+    assertTrue(h.coordinator.isNativeSuspended)
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
+    assertEquals(0, h.scheduler.activeEntries().size)
+
+    // Foreground return later resumes the suspended worklet with monotonic seq 2.
+    h.coordinator.onActivityStarted(101)
+    assertFalse(h.coordinator.isInBackground)
+    assertFalse(h.coordinator.isNativeSuspended)
+    assertEquals(listOf(LifecycleCommand(1L, 2L)), h.callbacks.resumeCalls)
+  }
+
+  @Test
+  fun overdueDeadlineRaceBeforeStartTunnelSynchronouslySuspendsBeforeStart() {
+    val h = Harness()
+    h.coordinator.seedStartedActivity(101)
+    h.startWorklet()
+
+    h.coordinator.onActivityStopped(101, isChangingConfigurations = false)
+    val pendingTimer = h.scheduler.activeEntries().single()
+
+    // Advance monotonic clock past deadline WITHOUT firing the coroutine timer yet.
+    h.clock.advanceBy(15_500L)
+    assertFalse(h.coordinator.isNativeSuspended)
+
+    // startTunnel checks deadline under lock -> must suspend synchronously before OP_START_TUNNEL.
+    h.enforceDeadlineBeforeStart()
+    assertTrue(h.coordinator.isNativeSuspended)
+    assertTrue(pendingTimer.cancelled)
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
+
+    // Late timer firing after synchronous suspend must not send a duplicate OP_SUSPEND.
+    pendingTimer.task()
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
   }
 
   @Test
@@ -151,7 +194,7 @@ class BackgroundSuspendCoordinatorTest {
     h.clock.advanceBy(20_000L)
     val gen = h.startWorklet()
     assertEquals(1L, gen)
-    assertEquals(listOf(1L), h.callbacks.suspendCalls)
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
     assertTrue(h.coordinator.isNativeSuspended)
     assertEquals(0, h.scheduler.activeEntries().size)
   }
@@ -174,7 +217,7 @@ class BackgroundSuspendCoordinatorTest {
     assertEquals(0, h.callbacks.suspendCalls.size)
     assertEquals(0, h.callbacks.resumeCalls.size)
 
-    // Even if a stale timer callback somehow fires after foreground return, it must be ignored.
+    // Stale timer callback firing after foreground return must be ignored.
     firstTimer.task()
     assertEquals(0, h.callbacks.suspendCalls.size)
     assertFalse(h.coordinator.isNativeSuspended)
@@ -182,54 +225,61 @@ class BackgroundSuspendCoordinatorTest {
     // Second background session runs to full expiry and resumes on foreground return.
     h.coordinator.onActivityStopped(101, isChangingConfigurations = false)
     h.scheduler.advanceTimeAndRunDue(15_000L)
-    assertEquals(listOf(1L), h.callbacks.suspendCalls)
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
     assertTrue(h.coordinator.isNativeSuspended)
 
     h.coordinator.onActivityStarted(101)
     assertFalse(h.coordinator.isNativeSuspended)
-    assertEquals(listOf(1L), h.callbacks.resumeCalls)
-    assertEquals(
-      listOf(
-        LifecycleEvent("suspended", 1L, 1L),
-        LifecycleEvent("reconnecting", 2L, 1L)
-      ),
-      h.callbacks.emittedEvents
-    )
+    assertEquals(listOf(LifecycleCommand(1L, 2L)), h.callbacks.resumeCalls)
   }
 
   @Test
-  fun activityConfigurationChangeDoesNotTriggerBackgroundSuspend() {
-    val h = Harness()
+  fun activityConfigurationChangeStaysForegroundWhenReplacedAndFallsBackToBackgroundIfNotReplaced() {
+    val h = Harness(configChangeFallbackMs = 2_000L)
     h.coordinator.seedStartedActivity(101)
     h.startWorklet()
 
+    // Case 1: replacement activity arrives within fallback window -> stays foreground.
     h.coordinator.onActivityStopped(101, isChangingConfigurations = true)
     assertFalse(h.coordinator.isInBackground)
-    assertEquals(0, h.scheduler.activeEntries().size)
+    assertEquals(1, h.scheduler.activeEntries().size)
+    assertEquals(2_000L, h.scheduler.activeEntries().single().delayMs)
+    val fallbackTimer = h.scheduler.activeEntries().single()
+
+    h.scheduler.advanceTimeAndRunDue(500L)
+    h.coordinator.onActivityStarted(102)
+    assertTrue(fallbackTimer.cancelled)
+    assertFalse(h.coordinator.isInBackground)
+    assertEquals(1, h.coordinator.startedActivityCount)
 
     h.scheduler.advanceTimeAndRunDue(30_000L)
     assertEquals(0, h.callbacks.suspendCalls.size)
 
-    h.coordinator.onActivityStarted(102)
+    // Case 2: no replacement activity ever arrives -> fallback transitions to background.
+    h.coordinator.onActivityStopped(102, isChangingConfigurations = true)
     assertFalse(h.coordinator.isInBackground)
-    assertEquals(1, h.coordinator.startedActivityCount)
 
-    // Real background after recreated activity stops normally.
-    h.coordinator.onActivityStopped(102, isChangingConfigurations = false)
+    h.scheduler.advanceTimeAndRunDue(1_999L)
+    assertFalse(h.coordinator.isInBackground)
+
+    h.scheduler.advanceTimeAndRunDue(1L)
     assertTrue(h.coordinator.isInBackground)
     assertEquals(1, h.scheduler.activeEntries().size)
+    assertEquals(15_000L, h.scheduler.activeEntries().single().delayMs)
+
+    h.scheduler.advanceTimeAndRunDue(15_000L)
+    assertTrue(h.coordinator.isNativeSuspended)
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
   }
 
   @Test
   fun multiActivityStartStopRefcountingKeepsForegroundUntilLastActivityStops() {
     val h = Harness()
     h.coordinator.seedStartedActivity(101)
-    // Duplicate start of already-seeded activity must be idempotent.
     h.coordinator.onActivityStarted(101)
     assertEquals(1, h.coordinator.startedActivityCount)
     h.startWorklet()
 
-    // Second activity starts -> count 2; first stops -> count 1 (still foreground).
     h.coordinator.onActivityStarted(202)
     assertEquals(2, h.coordinator.startedActivityCount)
     h.coordinator.onActivityStopped(101, isChangingConfigurations = false)
@@ -237,7 +287,6 @@ class BackgroundSuspendCoordinatorTest {
     assertFalse(h.coordinator.isInBackground)
     assertEquals(0, h.scheduler.activeEntries().size)
 
-    // Second activity stops -> count 0 -> enters background.
     h.coordinator.onActivityStopped(202, isChangingConfigurations = false)
     assertEquals(0, h.coordinator.startedActivityCount)
     assertTrue(h.coordinator.isInBackground)
@@ -261,12 +310,11 @@ class BackgroundSuspendCoordinatorTest {
     assertEquals(1, h.scheduler.activeEntries().size)
     assertEquals(10_000L, h.scheduler.activeEntries().single().delayMs)
 
-    // Invoking the stale timer callback manually must not suspend gen2 early.
     staleTimer.task()
     assertEquals(0, h.callbacks.suspendCalls.size)
 
     h.scheduler.advanceTimeAndRunDue(10_000L)
-    assertEquals(listOf(2L), h.callbacks.suspendCalls)
+    assertEquals(listOf(LifecycleCommand(2L, 2L)), h.callbacks.suspendCalls)
   }
 
   @Test
@@ -291,23 +339,23 @@ class BackgroundSuspendCoordinatorTest {
     h.coordinator.onActivityStopped(101, isChangingConfigurations = false)
     h.clock.advanceBy(6_000L)
 
-    // Updating grace to 10s when 6s already elapsed must schedule only remaining 4s (not 10s).
     h.coordinator.setBackgroundSuspendGraceMs(10_000.0)
     assertEquals(1, h.scheduler.activeEntries().size)
     assertEquals(4_000L, h.scheduler.activeEntries().single().delayMs)
 
-    // Updating grace to 5s when 6s already elapsed must suspend immediately.
     h.coordinator.setBackgroundSuspendGraceMs(5_000.0)
     assertEquals(0, h.scheduler.activeEntries().size)
-    assertEquals(listOf(1L), h.callbacks.suspendCalls)
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
     assertTrue(h.coordinator.isNativeSuspended)
 
-    // Returning foreground and configuring 0ms suspends immediately on next background entry.
     h.coordinator.onActivityStarted(101)
-    assertEquals(listOf(1L), h.callbacks.resumeCalls)
+    assertEquals(listOf(LifecycleCommand(1L, 2L)), h.callbacks.resumeCalls)
     h.coordinator.setBackgroundSuspendGraceMs(0.0)
     h.coordinator.onActivityStopped(101, isChangingConfigurations = false)
-    assertEquals(listOf(1L, 1L), h.callbacks.suspendCalls)
+    assertEquals(
+      listOf(LifecycleCommand(1L, 1L), LifecycleCommand(1L, 3L)),
+      h.callbacks.suspendCalls
+    )
     assertEquals(0, h.scheduler.activeEntries().size)
     assertTrue(h.coordinator.isNativeSuspended)
   }

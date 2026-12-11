@@ -1469,6 +1469,7 @@ function createWorkletEngine(options) {
     deps,
     bootstrap,
     dhtHost,
+    onDialAttempt,
   } = options;
   const connectTimeoutMs =
     options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
@@ -2125,6 +2126,10 @@ function createWorkletEngine(options) {
       return;
     }
 
+    if (typeof onDialAttempt === "function") {
+      onDialAttempt(state.tunnelId);
+    }
+
     detachRemoteTransport(state);
     if (state.reconnectTimer !== null) {
       clearTimeout(state.reconnectTimer);
@@ -2498,6 +2503,25 @@ function createWorkletEngine(options) {
     }
   }
 
+  function parseLifecycleSeqPayload(rawPayload) {
+    if (!rawPayload || rawPayload.byteLength === 0) return null;
+    try {
+      const parsed = JSON.parse(b4a.toString(rawPayload, "utf8"));
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.lifecycleSeq === "number" &&
+        Number.isInteger(parsed.lifecycleSeq) &&
+        parsed.lifecycleSeq > 0
+      ) {
+        return parsed.lifecycleSeq;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   function dispatchCommand(op, tunnelId, payload) {
     if (engineDestroyed) return;
     if (op === OP_WARMUP) {
@@ -2514,6 +2538,7 @@ function createWorkletEngine(options) {
       return;
     }
     if (op === OP_SUSPEND) {
+      const lifecycleSeq = parseLifecycleSeqPayload(payload);
       suspendEpoch += 1;
       desiredSuspended = true;
       for (const state of Array.from(tunnels.values())) {
@@ -2542,10 +2567,17 @@ function createWorkletEngine(options) {
             });
           }
         }
+        if (desiredSuspended && !engineDestroyed) {
+          emitEvent(EVT_TUNNEL_STATUS, 0, {
+            status: "suspended",
+            ...(lifecycleSeq !== null ? { lifecycleSeq } : {}),
+          });
+        }
       });
       return;
     }
     if (op === OP_RESUME) {
+      const lifecycleSeq = parseLifecycleSeqPayload(payload);
       desiredSuspended = false;
       void runLifecycle(async () => {
         if (desiredSuspended || engineDestroyed) return;
@@ -2576,6 +2608,12 @@ function createWorkletEngine(options) {
               void 0;
             }
           }
+        }
+        if (!desiredSuspended && !engineDestroyed) {
+          emitEvent(EVT_TUNNEL_STATUS, 0, {
+            status: "active",
+            ...(lifecycleSeq !== null ? { lifecycleSeq } : {}),
+          });
         }
       });
       return;

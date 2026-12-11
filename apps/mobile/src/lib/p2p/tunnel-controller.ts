@@ -1,3 +1,8 @@
+import {
+  createEngineLifecycleCursor,
+  evaluateEngineEventOrder,
+  type EngineLifecycleCursor,
+} from "../../../modules/bb-holepunch-p2p/client";
 import type { AppStateLike } from "../realtime/app-state";
 import {
   P2P_LOOPBACK_TOKEN_HEADER,
@@ -221,7 +226,8 @@ export class MobileP2PTunnelController {
   private appStateSubscription: { remove(): void } | null = null;
   private backgroundTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeGraceSynced = false;
-  private lastEngineLifecycleSeq = 0;
+  private readonly engineCursor: EngineLifecycleCursor =
+    createEngineLifecycleCursor();
   private warmedUp = false;
   private suspended = false;
   private disposed = false;
@@ -326,10 +332,12 @@ export class MobileP2PTunnelController {
       return inflight.promise;
     }
 
-    this.clearBackgroundTimer();
-    if (this.suspended) {
-      this.suspended = false;
-      this.bridge.resume();
+    if (!this.isBackgroundSuspendManagedNatively()) {
+      this.clearBackgroundTimer();
+      if (this.suspended) {
+        this.suspended = false;
+        this.bridge.resume();
+      }
     }
     this.warmup();
 
@@ -458,14 +466,12 @@ export class MobileP2PTunnelController {
       if (state === "background") {
         this.scheduleBackgroundSuspend();
       } else if (state === "active") {
-        this.clearBackgroundTimer();
-        if (
-          this.suspended ||
-          (this.isBackgroundSuspendManagedNatively() &&
-            (this.warmedUp || this.activeByPeer.size > 0))
-        ) {
-          this.suspended = false;
-          this.bridge.resume();
+        if (!this.isBackgroundSuspendManagedNatively()) {
+          this.clearBackgroundTimer();
+          if (this.suspended) {
+            this.suspended = false;
+            this.bridge.resume();
+          }
         }
       }
     });
@@ -542,34 +548,28 @@ export class MobileP2PTunnelController {
       this.onNetworkChanged?.();
       return;
     }
+    const order = evaluateEngineEventOrder(this.engineCursor, event);
+    if (order === "stale") {
+      return;
+    }
     if (
       event.tunnelId === 0 &&
       event.type === "status" &&
       this.isBackgroundSuspendManagedNatively()
     ) {
-      if (
-        typeof event.lifecycleSeq !== "number" ||
-        !Number.isInteger(event.lifecycleSeq) ||
-        event.lifecycleSeq <= this.lastEngineLifecycleSeq
-      ) {
-        return;
-      }
-      this.lastEngineLifecycleSeq = event.lifecycleSeq;
       if (event.status === "suspended") {
         this.clearBackgroundTimer();
         this.suspended = true;
-      } else if (event.status === "reconnecting" || event.status === "ready") {
+      } else if (
+        event.status === "active" ||
+        event.status === "reconnecting" ||
+        event.status === "ready"
+      ) {
         this.suspended = false;
       }
       return;
     }
     if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
-      if (
-        typeof event.lifecycleSeq === "number" &&
-        event.lifecycleSeq > this.lastEngineLifecycleSeq
-      ) {
-        this.lastEngineLifecycleSeq = event.lifecycleSeq;
-      }
       this.clearBackgroundTimer();
       this.warmedUp = false;
       this.suspended = false;

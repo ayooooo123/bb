@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createBbHolepunchP2pClient,
+  type NativeBbHolepunchP2pModule,
+} from "../../../modules/bb-holepunch-p2p/client";
 import type { AppStateLike, AppStateStatusLike } from "../realtime/app-state";
 import {
   BACKGROUND_SUSPEND_GRACE_MS,
@@ -270,7 +274,7 @@ describe("MobileP2PTunnelController", () => {
     expect(appState.listenerCount()).toBe(0);
   });
 
-  it("defers the background grace timer to native Kotlin, tracks sequenced engine status events, ignores stale/per-tunnel events, and calls resume idempotently on foreground", async () => {
+  it("defers background suspend/resume to native Kotlin without implicit JS resume, ignores stale/per-tunnel events, and ignores stale-generation fatals", async () => {
     const fake = createFakeBridge(true, {
       handlesBackgroundSuspendNatively: true,
     });
@@ -286,8 +290,17 @@ describe("MobileP2PTunnelController", () => {
     appState.emit("active");
     expect(fake.resumes).toBe(0);
 
-    await controller.ensureTunnel({ serverPublicKey: SAMPLE_SERVER_KEY });
-    expect(fake.configuredGraceMsCalls).toEqual([12_000]);
+    fake.emitEvent({
+      type: "worklet-ready",
+      tunnelId: 0,
+      status: "ready",
+      workletGeneration: 1,
+    });
+    const active1 = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+    });
+    expect(active1.tunnelId).toBe(1);
+    expect(fake.resumes).toBe(0);
 
     appState.emit("background");
     vi.advanceTimersByTime(BACKGROUND_SUSPEND_GRACE_MS * 3);
@@ -298,6 +311,7 @@ describe("MobileP2PTunnelController", () => {
       type: "status",
       tunnelId: 1,
       status: "suspended",
+      workletGeneration: 1,
     });
     expect(controller.isSuspended).toBe(false);
 
@@ -305,6 +319,7 @@ describe("MobileP2PTunnelController", () => {
       type: "status",
       tunnelId: 0,
       status: "suspended",
+      workletGeneration: 1,
     });
     expect(controller.isSuspended).toBe(false);
 
@@ -322,13 +337,22 @@ describe("MobileP2PTunnelController", () => {
       tunnelId: 1,
       status: "ready",
       port: 51_234,
+      workletGeneration: 1,
     });
     expect(controller.isSuspended).toBe(true);
+
+    appState.emit("active");
+    expect(fake.resumes).toBe(0);
+
+    await controller.ensureTunnel({
+      serverPublicKey: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+    });
+    expect(fake.resumes).toBe(0);
 
     fake.emitEvent({
       type: "status",
       tunnelId: 0,
-      status: "reconnecting",
+      status: "active",
       lifecycleSeq: 3,
       workletGeneration: 1,
     });
@@ -350,15 +374,23 @@ describe("MobileP2PTunnelController", () => {
     });
     expect(controller.isSuspended).toBe(false);
 
-    appState.emit("active");
-    expect(fake.resumes).toBe(1);
-    expect(controller.isSuspended).toBe(false);
-
-    appState.emit("background");
-    vi.advanceTimersByTime(BACKGROUND_SUSPEND_GRACE_MS * 2);
-    expect(fake.suspends).toBe(0);
-    appState.emit("active");
-    expect(fake.resumes).toBe(2);
+    fake.emitEvent({
+      type: "worklet-ready",
+      tunnelId: 0,
+      status: "ready",
+      workletGeneration: 2,
+    });
+    fake.emitEvent({
+      type: "error",
+      tunnelId: 0,
+      status: "error",
+      code: "worklet_ipc_closed",
+      message: "stale gen 1 fatal",
+      fatal: true,
+      workletGeneration: 1,
+      lifecycleSeq: 99,
+    });
+    expect(controller.getActiveTunnel(SAMPLE_SERVER_KEY)?.tunnelId).toBe(1);
 
     controller.suspend();
     controller.suspend();
@@ -366,11 +398,140 @@ describe("MobileP2PTunnelController", () => {
     expect(controller.isSuspended).toBe(true);
 
     controller.resume();
-    expect(fake.resumes).toBe(3);
+    expect(fake.resumes).toBe(1);
     expect(controller.isSuspended).toBe(false);
 
     controller.dispose();
     expect(appState.listenerCount()).toBe(0);
+  });
+
+  it("pauses startTunnel timeout while engine is suspended and ignores stale-generation fatals in BbHolepunchP2pClient", async () => {
+    const listeners = new Set<(event: P2PTunnelEvent) => void>();
+    const stoppedIds: number[] = [];
+    const startedIds: number[] = [];
+    const emit = (event: P2PTunnelEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    const fakeNative: NativeBbHolepunchP2pModule = {
+      handlesBackgroundSuspendNatively: true,
+      isAvailable: () => true,
+      warmup() {},
+      startTunnel(tunnelId) {
+        startedIds.push(tunnelId);
+      },
+      stopTunnel(tunnelId) {
+        stoppedIds.push(tunnelId);
+      },
+      suspend() {},
+      resume() {},
+      networkChanged() {},
+      setRelayThrough() {},
+      setBackgroundSuspendGraceMs() {},
+      addListener(_name, listener) {
+        listeners.add(listener);
+        return {
+          remove() {
+            listeners.delete(listener);
+          },
+        };
+      },
+    };
+
+    const client = createBbHolepunchP2pClient(fakeNative);
+    client.warmup();
+    emit({
+      type: "worklet-ready",
+      tunnelId: 0,
+      status: "ready",
+      workletGeneration: 2,
+    });
+
+    const p1 = client.startTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      localPort: 51_001,
+      timeoutMs: 10_000,
+    });
+    expect(startedIds).toEqual([1]);
+
+    vi.advanceTimersByTime(4_000);
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "suspended",
+      workletGeneration: 2,
+      lifecycleSeq: 1,
+    });
+
+    vi.advanceTimersByTime(60_000);
+    expect(stoppedIds).toEqual([]);
+
+    emit({
+      type: "error",
+      tunnelId: 0,
+      status: "error",
+      code: "worklet_ipc_closed",
+      message: "stale gen 1 fatal",
+      fatal: true,
+      workletGeneration: 1,
+      lifecycleSeq: 50,
+    });
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "active",
+      workletGeneration: 2,
+      lifecycleSeq: 2,
+    });
+
+    vi.advanceTimersByTime(5_500);
+    expect(stoppedIds).toEqual([]);
+
+    emit({
+      type: "ready",
+      tunnelId: 1,
+      status: "ready",
+      workletGeneration: 2,
+      port: 51_001,
+      clientPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      deviceId: "dev_1",
+      loopbackToken: "tok_1",
+    });
+    const started1 = await p1;
+    expect(started1.port).toBe(51_001);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "suspended",
+      workletGeneration: 2,
+      lifecycleSeq: 3,
+    });
+    const p2 = client.startTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      localPort: 51_002,
+      timeoutMs: 5_000,
+    });
+    const p2Rejection = expect(p2).rejects.toThrow(/Timed out/u);
+
+    vi.advanceTimersByTime(60_000);
+    expect(stoppedIds).toEqual([]);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "active",
+      workletGeneration: 2,
+      lifecycleSeq: 4,
+    });
+    vi.advanceTimersByTime(4_999);
+    expect(stoppedIds).toEqual([]);
+
+    vi.advanceTimersByTime(1);
+    await p2Rejection;
+    expect(stoppedIds).toEqual([2]);
+
+    client.dispose();
   });
 
   it("validates suspendGraceMs integer range [0, 86_400_000] and accepts boundary values", () => {

@@ -5,6 +5,7 @@ export const P2P_LOOPBACK_TOKEN_QUERY = "__bb_p2p_token";
 export type P2PTunnelStatus =
   | "connecting"
   | "ready"
+  | "active"
   | "reconnecting"
   | "suspended"
   | "closed"

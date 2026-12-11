@@ -79,6 +79,7 @@ interface WorkletCoreModule {
     storageDir: string | null;
     bootstrap: readonly string[];
     dhtHost: string;
+    onDialAttempt?: (tunnelId: number) => void;
     deps: {
       fs: typeof fs;
       path: typeof path;
@@ -141,6 +142,7 @@ function createWorkletIpcHarness(
   overrides?: {
     net?: typeof net;
     HyperDHT?: typeof HyperDHT;
+    onDialAttempt?: (tunnelId: number) => void;
   },
 ) {
   const hostToWorklet = new PassThrough();
@@ -191,6 +193,9 @@ function createWorkletIpcHarness(
     storageDir,
     bootstrap,
     dhtHost: "127.0.0.1",
+    ...(overrides?.onDialAttempt
+      ? { onDialAttempt: overrides.onDialAttempt }
+      : {}),
     deps: {
       fs,
       path,
@@ -898,6 +903,7 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     await p2pServer.start();
     cleanups.push(() => p2pServer.stop());
 
+    let dialEntryCount = 0;
     let connectDialCount = 0;
     const InstrumentedHyperDHT = class extends HyperDHT {
       override connect(
@@ -926,7 +932,12 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
       core,
       mobileDataDir,
       [dhtNet.bootstrapAddr],
-      { HyperDHT: InstrumentedHyperDHT },
+      {
+        HyperDHT: InstrumentedHyperDHT,
+        onDialAttempt: () => {
+          dialEntryCount += 1;
+        },
+      },
     );
     cleanups.push(() => worklet.destroy());
 
@@ -948,6 +959,7 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     );
     const port = Number(initialReady.body.port);
     const token = String(initialReady.body.loopbackToken ?? "");
+    expect(dialEntryCount).toBe(1);
     expect(connectDialCount).toBe(1);
     await waitForCondition(
       () => p2pServer.activeConnectionCount === 1,
@@ -955,13 +967,14 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     );
 
     const beforeDoubleSuspend = worklet.cursor();
-    worklet.sendCommand(core.OP_SUSPEND, 0);
-    worklet.sendCommand(core.OP_SUSPEND, 0);
+    worklet.sendCommand(core.OP_SUSPEND, 0, { lifecycleSeq: 1 });
+    worklet.sendCommand(core.OP_SUSPEND, 0, { lifecycleSeq: 2 });
     await worklet.waitForEvent(
       (evt) =>
-        evt.tunnelId === 1 &&
+        evt.tunnelId === 0 &&
         evt.op === core.EVT_TUNNEL_STATUS &&
-        evt.body.status === "suspended",
+        evt.body.status === "suspended" &&
+        evt.body.lifecycleSeq === 2,
       beforeDoubleSuspend,
     );
     await waitForCondition(
@@ -969,7 +982,7 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
       "suspended activeConnectionCount === 0",
     );
 
-    const suspendedEvents = worklet.events
+    const suspendedTunnelEvents = worklet.events
       .slice(beforeDoubleSuspend)
       .filter(
         (evt) =>
@@ -977,22 +990,35 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
           evt.op === core.EVT_TUNNEL_STATUS &&
           evt.body.status === "suspended",
       );
-    expect(suspendedEvents).toHaveLength(1);
+    expect(suspendedTunnelEvents).toHaveLength(1);
+    expect(dialEntryCount).toBe(1);
     expect(connectDialCount).toBe(1);
 
     const beforeDoubleResume = worklet.cursor();
+    const dialEntriesBeforeDoubleResume = dialEntryCount;
     const dialsBeforeDoubleResume = connectDialCount;
-    worklet.sendCommand(core.OP_RESUME, 0);
-    worklet.sendCommand(core.OP_RESUME, 0);
-    await worklet.waitForEvent(
-      (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
-      beforeDoubleResume,
-    );
+    worklet.sendCommand(core.OP_RESUME, 0, { lifecycleSeq: 3 });
+    worklet.sendCommand(core.OP_RESUME, 0, { lifecycleSeq: 4 });
+    await Promise.all([
+      worklet.waitForEvent(
+        (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
+        beforeDoubleResume,
+      ),
+      worklet.waitForEvent(
+        (evt) =>
+          evt.tunnelId === 0 &&
+          evt.op === core.EVT_TUNNEL_STATUS &&
+          evt.body.status === "active" &&
+          evt.body.lifecycleSeq === 4,
+        beforeDoubleResume,
+      ),
+    ]);
     await waitForCondition(
       () => p2pServer.activeConnectionCount === 1,
       "resumed activeConnectionCount === 1",
     );
 
+    expect(dialEntryCount - dialEntriesBeforeDoubleResume).toBe(1);
     expect(connectDialCount - dialsBeforeDoubleResume).toBe(1);
     const readyAfterDoubleResume = worklet.events
       .slice(beforeDoubleResume)
@@ -1000,12 +1026,22 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     expect(readyAfterDoubleResume).toHaveLength(1);
 
     const beforeThirdResume = worklet.cursor();
+    const dialEntriesBeforeThirdResume = dialEntryCount;
     const dialsBeforeThirdResume = connectDialCount;
-    worklet.sendCommand(core.OP_RESUME, 0);
+    worklet.sendCommand(core.OP_RESUME, 0, { lifecycleSeq: 5 });
+    await worklet.waitForEvent(
+      (evt) =>
+        evt.tunnelId === 0 &&
+        evt.op === core.EVT_TUNNEL_STATUS &&
+        evt.body.status === "active" &&
+        evt.body.lifecycleSeq === 5,
+      beforeThirdResume,
+    );
     const res = await fetch(`http://127.0.0.1:${port}/health`, {
       headers: { [core.LOOPBACK_TOKEN_HEADER]: token },
     });
     expect(res.status).toBe(200);
+    expect(dialEntryCount).toBe(dialEntriesBeforeThirdResume);
     expect(connectDialCount).toBe(dialsBeforeThirdResume);
     expect(
       worklet.events
@@ -1016,12 +1052,13 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     ).toHaveLength(0);
 
     const beforeSuspendForRace = worklet.cursor();
-    worklet.sendCommand(core.OP_SUSPEND, 0);
+    worklet.sendCommand(core.OP_SUSPEND, 0, { lifecycleSeq: 6 });
     await worklet.waitForEvent(
       (evt) =>
-        evt.tunnelId === 1 &&
+        evt.tunnelId === 0 &&
         evt.op === core.EVT_TUNNEL_STATUS &&
-        evt.body.status === "suspended",
+        evt.body.status === "suspended" &&
+        evt.body.lifecycleSeq === 6,
       beforeSuspendForRace,
     );
     await waitForCondition(
@@ -1030,8 +1067,9 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     );
 
     const beforeResumeAndStart = worklet.cursor();
+    const dialEntriesBeforeResumeAndStart = dialEntryCount;
     const dialsBeforeResumeAndStart = connectDialCount;
-    worklet.sendCommand(core.OP_RESUME, 0);
+    worklet.sendCommand(core.OP_RESUME, 0, { lifecycleSeq: 7 });
     worklet.sendCommand(core.OP_START_TUNNEL, 2, {
       serverPublicKey: p2pServer.publicKeyB64Url,
       localPort: 0,
@@ -1050,10 +1088,11 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
       () => p2pServer.activeConnectionCount === 2,
       "dual-tunnel activeConnectionCount === 2",
     );
+    expect(dialEntryCount - dialEntriesBeforeResumeAndStart).toBe(2);
     expect(connectDialCount - dialsBeforeResumeAndStart).toBe(2);
   });
 
-  it("keeps loopback server valid and emits port > 0 when OP_SUSPEND races an in-flight loopback bind", async () => {
+  it("performs exactly 1 loopback bind and emits port > 0 when OP_SUSPEND and OP_NETWORK_CHANGED race an in-flight bind", async () => {
     const core = loadWorkletCoreWithoutGlobalProcess();
     const tmpRoot = fs.mkdtempSync(
       path.join(os.tmpdir(), "bb-worklet-bind-race-"),
@@ -1090,16 +1129,23 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     const firstListenGate = new Promise<void>((resolve) => {
       releaseFirstListen = resolve;
     });
-    let interceptedFirstListen = false;
+    let resolveFirstListenCompleted!: () => void;
+    const firstListenCompleted = new Promise<void>((resolve) => {
+      resolveFirstListenCompleted = resolve;
+    });
+    let loopbackBindCount = 0;
 
     const gatedNet = {
       ...net,
       createServer: ((...createArgs: Parameters<typeof net.createServer>) => {
         const server = net.createServer(...createArgs);
-        if (!interceptedFirstListen) {
-          interceptedFirstListen = true;
+        loopbackBindCount += 1;
+        if (loopbackBindCount === 1) {
           const originalListen = server.listen.bind(server);
           server.listen = ((...listenArgs: unknown[]) => {
+            server.once("listening", () => {
+              resolveFirstListenCompleted();
+            });
             resolveListenReached();
             void firstListenGate.then(() => {
               (originalListen as (...args: unknown[]) => net.Server)(
@@ -1137,26 +1183,29 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
 
     await listenReached;
     const beforeSuspend = worklet.cursor();
-    worklet.sendCommand(core.OP_SUSPEND, 0);
+    worklet.sendCommand(core.OP_SUSPEND, 0, { lifecycleSeq: 1 });
+    worklet.sendCommand(core.OP_NETWORK_CHANGED, 0);
     await worklet.waitForEvent(
       (evt) =>
-        evt.tunnelId === 1 &&
+        evt.tunnelId === 0 &&
         evt.op === core.EVT_TUNNEL_STATUS &&
-        evt.body.status === "suspended",
+        evt.body.status === "suspended" &&
+        evt.body.lifecycleSeq === 1,
       beforeSuspend,
     );
 
     releaseFirstListen();
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await firstListenCompleted;
 
     const beforeResume = worklet.cursor();
-    worklet.sendCommand(core.OP_RESUME, 0);
+    worklet.sendCommand(core.OP_RESUME, 0, { lifecycleSeq: 2 });
     const resumedReady = await worklet.waitForEvent(
       (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
       beforeResume,
     );
     const boundPort = Number(resumedReady.body.port);
     const loopbackToken = String(resumedReady.body.loopbackToken ?? "");
+    expect(loopbackBindCount).toBe(1);
     expect(boundPort).toBeGreaterThan(0);
 
     const healthRes = await fetch(`http://127.0.0.1:${boundPort}/health`, {

@@ -14,24 +14,18 @@ internal fun interface TimerScheduler {
   fun schedule(delayMs: Long, task: () -> Unit): CancellableTimer
 }
 
-internal data class LifecycleEvent(
-  val status: String,
-  val lifecycleSeq: Long,
-  val workletGeneration: Long
-)
-
 internal interface BackgroundSuspendCallbacks {
-  fun sendSuspend(workletGeneration: Long): Boolean
-  fun sendResume(workletGeneration: Long): Boolean
-  fun emitLifecycleEvent(event: LifecycleEvent)
+  fun sendSuspend(workletGeneration: Long, lifecycleSeq: Long): Boolean
+  fun sendResume(workletGeneration: Long, lifecycleSeq: Long): Boolean
 }
 
 /**
  * Pure-Kotlin state machine coordinating the Android background P2P suspend grace timer.
  *
  * Tracks started activity visibility, preserves one monotonic background deadline per background
- * transition across worklet starts/restarts and grace updates, and tags engine-level lifecycle
- * acknowledgements with a strictly monotonic [LifecycleEvent.lifecycleSeq].
+ * transition across worklet starts/restarts and grace updates, enforces overdue deadlines
+ * synchronously before tunnel starts, and allocates strictly monotonic `lifecycleSeq` numbers
+ * forwarded over IPC so the worklet itself emits authoritative engine lifecycle acknowledgements.
  *
  * Note: An in-process background timer is best-effort under Android's cached-app freezer; without
  * a foreground service the OS may freeze a cached process around ~10s, in which case the remote
@@ -41,9 +35,11 @@ internal class BackgroundSuspendCoordinator(
   private val lock: Any = Any(),
   private val clock: MonotonicClock,
   private val scheduler: TimerScheduler,
-  private val callbacks: BackgroundSuspendCallbacks
+  private val callbacks: BackgroundSuspendCallbacks,
+  private val configChangeFallbackMs: Long = DEFAULT_CONFIG_CHANGE_FALLBACK_MS
 ) {
   private val startedActivityIds = LinkedHashSet<Int>()
+  private var hasObservedActivityCallback: Boolean = false
   private var configChangeInProgress: Boolean = false
   private var inBackground: Boolean = false
   private var backgroundEnteredAtMs: Long? = null
@@ -57,6 +53,8 @@ internal class BackgroundSuspendCoordinator(
 
   private var timerGeneration: Long = 0L
   private var pendingTimer: CancellableTimer? = null
+  private var configChangeFallbackGeneration: Long = 0L
+  private var configChangeFallbackTimer: CancellableTimer? = null
 
   val isInBackground: Boolean
     get() = synchronized(lock) { inBackground }
@@ -73,11 +71,39 @@ internal class BackgroundSuspendCoordinator(
   fun currentGraceMs(): Long = synchronized(lock) { graceMs }
 
   fun seedStartedActivity(activityId: Int) {
+    seedInitialVisibility(startedActivityId = activityId, initiallyForeground = true)
+  }
+
+  /**
+   * Seeds initial process/activity visibility on cold attach unless live ActivityLifecycleCallbacks
+   * have already been observed.
+   */
+  fun seedInitialVisibility(startedActivityId: Int?, initiallyForeground: Boolean) {
     synchronized(lock) {
-      startedActivityIds.add(activityId)
-      configChangeInProgress = false
-      inBackground = false
-      backgroundEnteredAtMs = null
+      if (hasObservedActivityCallback) {
+        return
+      }
+      if (startedActivityId != null) {
+        startedActivityIds.add(startedActivityId)
+        configChangeInProgress = false
+        cancelConfigChangeFallbackLocked()
+        inBackground = false
+        backgroundEnteredAtMs = null
+      } else if (!initiallyForeground) {
+        startedActivityIds.clear()
+        configChangeInProgress = false
+        cancelConfigChangeFallbackLocked()
+        if (!inBackground) {
+          inBackground = true
+          backgroundEnteredAtMs = clock.nowMs()
+        }
+        reconcileBackgroundDeadlineLocked()
+      } else {
+        configChangeInProgress = false
+        cancelConfigChangeFallbackLocked()
+        inBackground = false
+        backgroundEnteredAtMs = null
+      }
     }
   }
 
@@ -89,25 +115,22 @@ internal class BackgroundSuspendCoordinator(
    */
   fun setBackgroundSuspendGraceMs(rawGraceMs: Double) {
     val validated = validateGraceMs(rawGraceMs)
-    val event = synchronized(lock) {
+    synchronized(lock) {
       graceMs = validated
       if (inBackground && activeWorkletGeneration != 0L && !nativeSuspended && !jsSuspended) {
         reconcileBackgroundDeadlineLocked()
-      } else {
-        null
       }
-    }
-    if (event != null) {
-      callbacks.emitLifecycleEvent(event)
     }
   }
 
   fun onActivityStarted(activityId: Int) {
-    val event = synchronized(lock) {
+    synchronized(lock) {
+      hasObservedActivityCallback = true
       startedActivityIds.add(activityId)
       configChangeInProgress = false
+      cancelConfigChangeFallbackLocked()
       if (!inBackground) {
-        return@synchronized null
+        return
       }
       inBackground = false
       backgroundEnteredAtMs = null
@@ -115,63 +138,67 @@ internal class BackgroundSuspendCoordinator(
       if (nativeSuspended) {
         nativeSuspended = false
         val gen = activeWorkletGeneration
-        if (gen != 0L && !jsSuspended && callbacks.sendResume(gen)) {
-          nextLifecycleEventLocked(STATUS_RECONNECTING, gen)
-        } else {
-          null
+        if (gen != 0L && !jsSuspended) {
+          val seq = ++lifecycleSeq
+          callbacks.sendResume(gen, seq)
         }
-      } else {
-        null
       }
-    }
-    if (event != null) {
-      callbacks.emitLifecycleEvent(event)
     }
   }
 
   fun onActivityStopped(activityId: Int, isChangingConfigurations: Boolean) {
-    val event = synchronized(lock) {
+    synchronized(lock) {
+      hasObservedActivityCallback = true
       startedActivityIds.remove(activityId)
       if (startedActivityIds.isNotEmpty()) {
-        return@synchronized null
+        return
       }
       if (isChangingConfigurations) {
         configChangeInProgress = true
-        return@synchronized null
+        scheduleConfigChangeFallbackLocked()
+        return
       }
       configChangeInProgress = false
-      if (inBackground) {
-        return@synchronized null
-      }
-      inBackground = true
-      backgroundEnteredAtMs = clock.nowMs()
-      reconcileBackgroundDeadlineLocked()
-    }
-    if (event != null) {
-      callbacks.emitLifecycleEvent(event)
+      cancelConfigChangeFallbackLocked()
+      enterBackgroundLocked()
     }
   }
 
   /**
-   * Must be invoked when a new worklet instance starts. Returns the new monotonic worklet
-   * generation and any lifecycle event to emit after releasing [lock].
+   * Must be invoked under [lock] when a new worklet instance starts. Returns the new monotonic
+   * worklet generation.
    */
-  fun onWorkletStartedLocked(): Pair<Long, LifecycleEvent?> {
+  fun onWorkletStartedLocked(): Long {
     val newGen = ++lastWorkletGeneration
     activeWorkletGeneration = newGen
     nativeSuspended = false
     jsSuspended = false
     cancelTimerLocked()
-    val event = if (inBackground) {
+    if (inBackground) {
       reconcileBackgroundDeadlineLocked()
-    } else {
-      null
     }
-    return newGen to event
+    return newGen
   }
 
   /**
-   * Invoked when the active worklet stops/crashes. Preserves [inBackground] and
+   * Must be invoked under [lock] immediately before enqueuing `OP_START_TUNNEL` so an overdue
+   * background deadline synchronously enqueues `OP_SUSPEND` before `OP_START_TUNNEL`.
+   */
+  fun enforceBackgroundDeadlineBeforeStartLocked() {
+    val targetWorkletGen = activeWorkletGeneration
+    if (!inBackground || targetWorkletGen == 0L || nativeSuspended || jsSuspended) {
+      return
+    }
+    val enteredAt = backgroundEnteredAtMs ?: clock.nowMs().also { backgroundEnteredAtMs = it }
+    val elapsedMs = (clock.nowMs() - enteredAt).coerceAtLeast(0L)
+    if (graceMs - elapsedMs <= 0L) {
+      cancelTimerLocked()
+      suspendForBackgroundLocked(targetWorkletGen)
+    }
+  }
+
+  /**
+   * Invoked under [lock] when the active worklet stops/crashes. Preserves [inBackground] and
    * [backgroundEnteredAtMs] so a subsequent restart while still backgrounded honors the original
    * deadline. Returns a new monotonic lifecycle sequence number when an active generation stopped.
    */
@@ -187,49 +214,39 @@ internal class BackgroundSuspendCoordinator(
   }
 
   fun onJsSuspend() {
-    val event = synchronized(lock) {
+    synchronized(lock) {
       cancelTimerLocked()
       nativeSuspended = false
       val gen = activeWorkletGeneration
       if (gen == 0L) {
-        return@synchronized null
+        return
       }
       jsSuspended = true
-      if (callbacks.sendSuspend(gen)) {
-        nextLifecycleEventLocked(STATUS_SUSPENDED, gen)
-      } else {
-        null
-      }
-    }
-    if (event != null) {
-      callbacks.emitLifecycleEvent(event)
+      val seq = ++lifecycleSeq
+      callbacks.sendSuspend(gen, seq)
     }
   }
 
   fun onJsResume() {
-    val event = synchronized(lock) {
+    synchronized(lock) {
       cancelTimerLocked()
       nativeSuspended = false
       jsSuspended = false
       val gen = activeWorkletGeneration
       if (gen == 0L) {
-        return@synchronized null
+        return
       }
-      if (callbacks.sendResume(gen)) {
-        nextLifecycleEventLocked(STATUS_RECONNECTING, gen)
-      } else {
-        null
-      }
-    }
-    if (event != null) {
-      callbacks.emitLifecycleEvent(event)
+      val seq = ++lifecycleSeq
+      callbacks.sendResume(gen, seq)
     }
   }
 
   fun destroy() {
     synchronized(lock) {
       cancelTimerLocked()
+      cancelConfigChangeFallbackLocked()
       startedActivityIds.clear()
+      hasObservedActivityCallback = false
       configChangeInProgress = false
       inBackground = false
       backgroundEnteredAtMs = null
@@ -239,27 +256,66 @@ internal class BackgroundSuspendCoordinator(
     }
   }
 
-  private fun reconcileBackgroundDeadlineLocked(): LifecycleEvent? {
+  private fun enterBackgroundLocked() {
+    if (inBackground) {
+      return
+    }
+    inBackground = true
+    backgroundEnteredAtMs = clock.nowMs()
+    reconcileBackgroundDeadlineLocked()
+  }
+
+  private fun scheduleConfigChangeFallbackLocked() {
+    cancelConfigChangeFallbackLocked()
+    val expectedFallbackGen = configChangeFallbackGeneration
+    configChangeFallbackTimer = scheduler.schedule(configChangeFallbackMs) {
+      onConfigChangeFallbackFired(expectedFallbackGen)
+    }
+  }
+
+  private fun cancelConfigChangeFallbackLocked() {
+    configChangeFallbackGeneration += 1L
+    configChangeFallbackTimer?.cancel()
+    configChangeFallbackTimer = null
+  }
+
+  private fun onConfigChangeFallbackFired(expectedFallbackGen: Long) {
+    synchronized(lock) {
+      if (
+        configChangeFallbackGeneration != expectedFallbackGen ||
+        !configChangeInProgress ||
+        startedActivityIds.isNotEmpty() ||
+        inBackground
+      ) {
+        return
+      }
+      configChangeFallbackTimer = null
+      configChangeInProgress = false
+      enterBackgroundLocked()
+    }
+  }
+
+  private fun reconcileBackgroundDeadlineLocked() {
     val targetWorkletGen = activeWorkletGeneration
     if (!inBackground || targetWorkletGen == 0L || nativeSuspended || jsSuspended) {
-      return null
+      return
     }
     val enteredAt = backgroundEnteredAtMs ?: clock.nowMs().also { backgroundEnteredAtMs = it }
     val elapsedMs = (clock.nowMs() - enteredAt).coerceAtLeast(0L)
     val remainingMs = graceMs - elapsedMs
     cancelTimerLocked()
     if (remainingMs <= 0L) {
-      return suspendForBackgroundLocked(targetWorkletGen)
+      suspendForBackgroundLocked(targetWorkletGen)
+      return
     }
     val expectedTimerGen = timerGeneration
     pendingTimer = scheduler.schedule(remainingMs) {
       onBackgroundTimerFired(targetWorkletGen, expectedTimerGen)
     }
-    return null
   }
 
   private fun onBackgroundTimerFired(targetWorkletGen: Long, expectedTimerGen: Long) {
-    val event = synchronized(lock) {
+    synchronized(lock) {
       if (
         timerGeneration != expectedTimerGen ||
         !inBackground ||
@@ -268,23 +324,20 @@ internal class BackgroundSuspendCoordinator(
         nativeSuspended ||
         jsSuspended
       ) {
-        return@synchronized null
+        return
       }
       pendingTimer = null
       suspendForBackgroundLocked(targetWorkletGen)
     }
-    if (event != null) {
-      callbacks.emitLifecycleEvent(event)
-    }
   }
 
-  private fun suspendForBackgroundLocked(targetWorkletGen: Long): LifecycleEvent? {
-    val sent = callbacks.sendSuspend(targetWorkletGen)
+  private fun suspendForBackgroundLocked(targetWorkletGen: Long) {
+    val seq = ++lifecycleSeq
+    val sent = callbacks.sendSuspend(targetWorkletGen, seq)
     if (!sent || activeWorkletGeneration != targetWorkletGen) {
-      return null
+      return
     }
     nativeSuspended = true
-    return nextLifecycleEventLocked(STATUS_SUSPENDED, targetWorkletGen)
   }
 
   private fun cancelTimerLocked() {
@@ -293,20 +346,10 @@ internal class BackgroundSuspendCoordinator(
     pendingTimer = null
   }
 
-  private fun nextLifecycleEventLocked(status: String, workletGeneration: Long): LifecycleEvent {
-    val seq = ++lifecycleSeq
-    return LifecycleEvent(
-      status = status,
-      lifecycleSeq = seq,
-      workletGeneration = workletGeneration
-    )
-  }
-
   companion object {
     const val DEFAULT_BACKGROUND_SUSPEND_GRACE_MS = 15_000L
     const val MAX_BACKGROUND_SUSPEND_GRACE_MS = 86_400_000L
-    const val STATUS_SUSPENDED = "suspended"
-    const val STATUS_RECONNECTING = "reconnecting"
+    const val DEFAULT_CONFIG_CHANGE_FALLBACK_MS = 2_000L
 
     fun validateGraceMs(raw: Double): Long {
       if (
