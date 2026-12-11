@@ -15,7 +15,10 @@
       "icon": "Globe"
     },
     "server": "./src/server.ts",
-    "app": "./app.tsx"
+    "app": "./app.tsx",
+    "skills": [
+      "skills"
+    ]
   },
   "keywords": [
     "bb-plugin"
