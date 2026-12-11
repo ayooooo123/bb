@@ -299,6 +299,40 @@ describe("holepunch-p2p plugin RPC, target guards & lifecycle", () => {
     expect(created!.isListening).toBe(false);
     expect(created!.stopCount).toBeGreaterThanOrEqual(1);
   });
+
+  it("aborts in-flight startup immediately when the background service signal aborts", async () => {
+    const neverResolvingStart = new Promise<void>(() => {});
+    let created: FakeManagedTransport | null = null;
+
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-plugin-holepunch-abort-"));
+    tempDirs.push(dataDir);
+    (globalThis as Record<symbol, string>)[BB_P2P_INGRESS_URL_SYMBOL] =
+      "http://127.0.0.1:41236";
+
+    const host = createFakePluginHost({
+      pluginId: "bb--holepunch-p2p",
+      loopbackBaseUrl: "http://127.0.0.1:38886",
+    });
+    hosts.push(host);
+
+    const plugin = createHolepunchP2PPlugin({
+      dataDir,
+      createTransport: (opts) => {
+        created = new FakeManagedTransport(opts);
+        created.startHook = () => neverResolvingStart;
+        return created;
+      },
+    });
+    await plugin(host.bb);
+    const service = host.harness.runService("p2p-transport");
+    await expect.poll(() => created?.startCount === 1).toBe(true);
+
+    service.controller.abort();
+    await service.done;
+
+    expect(created!.isListening).toBe(false);
+    expect(created!.stopCount).toBeGreaterThanOrEqual(1);
+  });
 });
 
 describe("bb p2p CLI", () => {

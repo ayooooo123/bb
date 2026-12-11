@@ -142,21 +142,43 @@ export function createExclusiveSecureJsonFile(
       return false;
     }
     if (code !== undefined && HARDLINK_UNSUPPORTED_CODES.has(code)) {
+      const payload = Buffer.from(contents, "utf8");
+      let fd: number;
       try {
-        const fd = openSync(targetPath, "wx", 0o600);
-        try {
-          writeFileSync(fd, contents, { encoding: "utf8" });
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-        return true;
-      } catch (fallbackError) {
-        if (getErrnoCode(fallbackError) === "EEXIST") {
+        fd = openSync(targetPath, "wx", 0o600);
+      } catch (openError) {
+        if (getErrnoCode(openError) === "EEXIST") {
           return false;
         }
-        throw fallbackError;
+        throw openError;
       }
+      try {
+        writeFileSync(fd, payload);
+        if (process.platform !== "win32") {
+          chmodSync(targetPath, 0o600);
+          const verifiedMode = statSync(targetPath).mode & 0o777;
+          if (verifiedMode !== 0o600) {
+            throw new Error(
+              `Failed to enforce 0600 permissions on ${targetPath} (mode 0${verifiedMode.toString(8)})`,
+            );
+          }
+        }
+        fsyncSync(fd);
+      } catch (writeError) {
+        try {
+          closeSync(fd);
+        } catch {
+          void 0;
+        }
+        try {
+          rmSync(targetPath, { force: true });
+        } catch {
+          void 0;
+        }
+        throw writeError;
+      }
+      closeSync(fd);
+      return true;
     }
     throw error;
   } finally {

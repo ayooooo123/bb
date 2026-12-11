@@ -121,6 +121,7 @@ export class HolepunchP2PClient {
   private receivedRelayHints: DhtNodeAddress[] = [];
   private hasConnected = false;
   private closed = false;
+  private closeNotified = false;
   private connectPromise: Promise<HolepunchP2PConnectResult> | null = null;
   private closePromise: Promise<void> | null = null;
 
@@ -330,11 +331,17 @@ export class HolepunchP2PClient {
       return this.closePromise;
     }
     this.closed = true;
+    let resolveClose!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      resolveClose = resolve;
+    });
+    this.closePromise = pending;
+
     if (!this.closeAbort.signal.aborted) {
       this.closeAbort.abort(new Error("HolepunchP2PClient closed"));
     }
 
-    const pending = (async () => {
+    void (async () => {
       const localServer = this.localServer;
       const tcpMux = this.tcpMux;
       const ctrlChannel = this.ctrlChannel;
@@ -378,10 +385,14 @@ export class HolepunchP2PClient {
       if (dht !== null) {
         await dht.destroy().catch(() => {});
       }
-      this.onClose?.();
-    })();
+      if (!this.closeNotified) {
+        this.closeNotified = true;
+        this.onClose?.();
+      }
+    })().finally(() => {
+      resolveClose();
+    });
 
-    this.closePromise = pending;
     return pending;
   }
 

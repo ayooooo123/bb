@@ -43,7 +43,6 @@ const DEFAULT_MAX_CONNECTIONS = 32;
 const DEFAULT_PRE_AUTH_TIMEOUT_MS = 10_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const MAX_MISSED_HEARTBEATS = 3;
-const STOP_TIMEOUT_MS = 5_000;
 const DHT_CACHE_LIMIT = 64;
 const AUTH_REJECT_FLUSH_MS = 250;
 
@@ -433,12 +432,20 @@ export class HolepunchP2PServer {
     const pending = (async () => {
       const cachedNodes =
         this.bootstrap === undefined
-          ? await readCachedDhtNodes(this.dataDir)
+          ? await Promise.race([
+              readCachedDhtNodes(this.dataDir),
+              waitForAbortSignal(this.stopAbort.signal).then(() => []),
+            ])
           : [];
       if (this.stopped || this.stopAbort.signal.aborted) {
         throw new Error("HolepunchP2PServer stopped during startup");
       }
-      const { default: HyperDHTCtor } = await import("hyperdht");
+      const { default: HyperDHTCtor } = await Promise.race([
+        import("hyperdht"),
+        waitForAbortSignal(this.stopAbort.signal).then(() => {
+          throw new Error("HolepunchP2PServer stopped during startup");
+        }),
+      ]);
       if (this.stopped || this.stopAbort.signal.aborted) {
         throw new Error("HolepunchP2PServer stopped during startup");
       }
@@ -531,23 +538,46 @@ export class HolepunchP2PServer {
     }
     this.stopped = true;
     this.listening = false;
+
+    let resolveStop!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      resolveStop = resolve;
+    });
+    this.stopPromise = pending;
+
     if (!this.stopAbort.signal.aborted) {
       this.stopAbort.abort(new Error("HolepunchP2PServer stopped"));
     }
 
-    const pending = (async () => {
+    void (async () => {
       this.stopHeartbeat();
+
+      for (const session of Array.from(this.sessions)) {
+        this.terminateSession(session);
+      }
+      this.sessions.clear();
 
       const inflightServer = this.startingServer;
       const inflightDht = this.startingDht;
       this.startingServer = null;
       this.startingDht = null;
-      if (inflightServer !== null) {
-        void inflightServer.close().catch(() => {});
-      }
-      if (inflightDht !== null) {
-        void inflightDht.destroy().catch(() => {});
-      }
+
+      const closePair = async (
+        targetServer: HyperDHTServer | null,
+        targetDht: HyperDHT | null,
+      ): Promise<void> => {
+        if (targetServer !== null) {
+          await targetServer.close().catch(() => {});
+        }
+        if (targetDht !== null) {
+          await targetDht.destroy().catch(() => {});
+        }
+      };
+
+      const inflightClosePromise =
+        inflightServer !== null || inflightDht !== null
+          ? closePair(inflightServer, inflightDht)
+          : Promise.resolve();
 
       if (this.startPromise !== null) {
         await this.startPromise.catch(() => {});
@@ -568,22 +598,20 @@ export class HolepunchP2PServer {
         await this.persistDhtNodes(dht);
       }
 
-      await Promise.race([
-        (async () => {
-          await server?.close().catch(() => {});
-          await dht?.destroy().catch(() => {});
-          await inflightServer?.close().catch(() => {});
-          await inflightDht?.destroy().catch(() => {});
-        })(),
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, STOP_TIMEOUT_MS);
-          timer.unref?.();
-        }),
-      ]);
-      this.onStateChange?.();
-    })();
+      const activeClosePromise =
+        server !== null || dht !== null
+          ? closePair(
+              server !== inflightServer ? server : null,
+              dht !== inflightDht ? dht : null,
+            )
+          : Promise.resolve();
 
-    this.stopPromise = pending;
+      await Promise.all([inflightClosePromise, activeClosePromise]);
+      this.onStateChange?.();
+    })().finally(() => {
+      resolveStop();
+    });
+
     return pending;
   }
 
@@ -980,6 +1008,12 @@ export class HolepunchP2PServer {
         session.missedHeartbeats += 1;
         if (session.missedHeartbeats > MAX_MISSED_HEARTBEATS) {
           this.terminateSession(session);
+          continue;
+        }
+        if (
+          readP2PStreamBufferedBytes(session.conn, session.mux) >=
+          MAX_CTRL_BUFFERED_BYTES
+        ) {
           continue;
         }
         try {

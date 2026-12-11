@@ -286,16 +286,25 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     );
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
-    expect(rejected[0]!.reason).toMatchObject({
-      name: HolepunchP2PAuthError.name,
-      code: "invalid_token",
-    });
     expect(server.listDevices()).toHaveLength(1);
+    const winnerHex = server.listDevices()[0]!.peerPublicKeyHex;
     expect(
-      [clientKeyA.publicKeyHex, clientKeyB.publicKeyHex].includes(
-        server.listDevices()[0]!.peerPublicKeyHex,
-      ),
+      [clientKeyA.publicKeyHex, clientKeyB.publicKeyHex].includes(winnerHex),
     ).toBe(true);
+    const loserHex =
+      winnerHex === clientKeyA.publicKeyHex
+        ? clientKeyB.publicKeyHex
+        : clientKeyA.publicKeyHex;
+    const loserReason = rejected[0]!.reason;
+    if (loserReason instanceof HolepunchP2PAuthError) {
+      expect(loserReason.code).toBe("invalid_token");
+    } else {
+      expect(loserReason).toBeInstanceOf(Error);
+      expect((loserReason as Error).message).not.toMatch(/Timed out/u);
+      expect(
+        await rejectedPeers.next(5_000, "losing racer firewall rejection"),
+      ).toBe(loserHex);
+    }
 
     const reuseOffer = server.createPairingOffer({ ttlMs: 60_000 });
     expect(reuseOffer.token.secret).not.toBe(offer.token.secret);
@@ -749,17 +758,25 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     await expect(inflightStart).rejects.toThrow(/stopped/iu);
     expect(cancelServer.isListening).toBe(false);
 
+    let cancelClientCloseCount = 0;
     const cancelClient = new HolepunchP2PClient({
       serverPublicKey: serverPubKey,
       keypair: clientKey,
       dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
       connectTimeoutMs: 15_000,
+      onClose: () => {
+        cancelClientCloseCount += 1;
+      },
     });
     activeClients.push(cancelClient);
     const inflightConnect = cancelClient.connect();
-    await cancelClient.close();
+    const closePromiseA = cancelClient.close();
+    const closePromiseB = cancelClient.close();
+    expect(closePromiseA).toBe(closePromiseB);
+    await closePromiseA;
     await expect(inflightConnect).rejects.toThrow(/closed/iu);
+    expect(cancelClientCloseCount).toBe(1);
 
     const bindCancelClient = new HolepunchP2PClient({
       serverPublicKey: serverPubKey,
