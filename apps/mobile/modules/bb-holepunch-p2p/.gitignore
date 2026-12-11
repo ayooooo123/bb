@@ -1,0 +1,5 @@
+android/build/
+android/src/main/generated-assets/
+android/src/main/generated-jniLibs/
+vendor/
+worklet/node_modules/

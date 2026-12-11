@@ -13,17 +13,22 @@ export const DIRECT_SIGN_IN_HELP =
 export type DirectServerCheck =
   | { kind: "ready"; serverUrl: string; device: DeviceAccessRecord | null }
   | { kind: "needs-code"; serverUrl: string; message: string }
-  | { kind: "failed"; message: string };
+  | { kind: "failed"; message: string; device?: DeviceAccessRecord };
 
 function probeFailure(
   stage: "health" | "config",
   error: string,
+  device?: DeviceAccessRecord,
 ): DirectServerCheck {
   const where =
     stage === "health"
       ? "Could not reach the server"
       : "Reached the server, but it does not look like bb";
-  return { kind: "failed", message: `${where}: ${error}` };
+  return {
+    kind: "failed",
+    message: `${where}: ${error}`,
+    ...(device === undefined ? {} : { device }),
+  };
 }
 
 export async function checkDirectServer(
@@ -61,18 +66,18 @@ function discardingStore(): DeviceAccessStore {
   };
 }
 
-export async function pairDirectServer(
-  args: PairDirectServerArgs,
+export interface ProbeDirectServerWithDeviceArgs {
+  serverUrl: string;
+  record: DeviceAccessRecord;
+  crypto: DeviceCryptoDeps;
+  fetchImpl: typeof fetch;
+  now?: () => number;
+}
+
+export async function probeDirectServerWithDevice(
+  args: ProbeDirectServerWithDeviceArgs,
 ): Promise<DirectServerCheck> {
-  const redeemed = await redeemDevicePairing(args);
-  if (!redeemed.ok) {
-    return {
-      kind: "needs-code",
-      serverUrl: args.serverUrl,
-      message: redeemed.error,
-    };
-  }
-  let record = redeemed.record;
+  let record = args.record;
   const auth = createDirectDeviceAuth({
     profileId: "pairing",
     serverUrl: args.serverUrl,
@@ -100,7 +105,27 @@ export async function pairDirectServer(
       message: probe.error,
     };
   }
-  return probeFailure(probe.stage, probe.error);
+  return probeFailure(probe.stage, probe.error, record);
+}
+
+export async function pairDirectServer(
+  args: PairDirectServerArgs,
+): Promise<DirectServerCheck> {
+  const redeemed = await redeemDevicePairing(args);
+  if (!redeemed.ok) {
+    return {
+      kind: "needs-code",
+      serverUrl: args.serverUrl,
+      message: redeemed.error,
+    };
+  }
+  return probeDirectServerWithDevice({
+    serverUrl: args.serverUrl,
+    record: redeemed.record,
+    crypto: args.crypto,
+    fetchImpl: args.fetchImpl,
+    ...(args.now === undefined ? {} : { now: args.now }),
+  });
 }
 
 export async function adoptDirectDevice(

@@ -35,6 +35,8 @@ import {
 import { adoptDirectDevice } from "@/lib/profiles";
 import { describeThisDevice } from "@/lib/device-label";
 import { createMobileFetch } from "@/lib/sdk/mobile-fetch";
+import { withP2PLoopbackFetchHeader } from "@/lib/p2p";
+import { getMobileP2PTunnelController } from "@/lib/p2p/instance";
 import {
   allowsSubframeLoad,
   bridgeServersForProfiles,
@@ -74,8 +76,14 @@ const APP_VERSION =
 const ANDROID_VERSION_CODE = Number(nativeBuildVersion);
 
 const IDLE_SESSION = { status: "idle" } as const;
+const AUTHENTICATING_SESSION = { status: "authenticating" } as const;
 
-const adoptionFetch = createMobileFetch((input, init) => fetch(input, init));
+const adoptionFetch = createMobileFetch(
+  withP2PLoopbackFetchHeader(
+    (input, init) => fetch(input, init),
+    (url) => getMobileP2PTunnelController().getLoopbackTokenForUrl(url),
+  ),
+);
 
 export function ProfileWebViewScreen() {
   const { tokens } = useTheme();
@@ -94,8 +102,23 @@ export function ProfileWebViewScreen() {
   const requestedProfileId = firstParam(params.profileId);
   const requestedPath = firstParam(params.path);
 
-  const profile = activeProfile;
-  const session = connection?.session ?? IDLE_SESSION;
+  const hasMatchingConnection =
+    activeProfile !== null &&
+    connection?.profile.id === activeProfile.id &&
+    connection.profile.mode === activeProfile.mode &&
+    (activeProfile.mode !== "direct" ||
+      activeProfile.p2p === undefined ||
+      (connection.profile.mode === "direct" &&
+        connection.profile.p2p?.serverPublicKey ===
+          activeProfile.p2p.serverPublicKey));
+  const profile = hasMatchingConnection ? connection.profile : activeProfile;
+  const awaitingP2PTunnel =
+    activeProfile?.mode === "direct" &&
+    activeProfile.p2p !== undefined &&
+    !hasMatchingConnection;
+  const session = awaitingP2PTunnel
+    ? AUTHENTICATING_SESSION
+    : (connection?.session ?? IDLE_SESSION);
   const webViewRef = useRef<WebView>(null);
   const canGoBack = useRef(false);
   const pageNavigates = useRef(false);
@@ -342,9 +365,12 @@ export function ProfileWebViewScreen() {
   }, [profile, safeArea, sourceUrl, voiceServerUrl]);
 
   const retry = useCallback(() => {
+    if (session.status === "error") {
+      void getActiveProfileConnector().renewBrowserSession();
+    }
     setLoad({ kind: "loading" });
     setReloadKey((value) => value + 1);
-  }, []);
+  }, [session.status]);
 
   const screen = resolveShellScreenState({
     storeReady: status === "ready",

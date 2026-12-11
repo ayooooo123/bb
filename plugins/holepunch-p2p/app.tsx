@@ -346,11 +346,11 @@ function HolepunchP2PSettingsSection() {
         {offer !== null ? (
           <div className="mt-2 space-y-2 rounded-md border border-border bg-background/60 p-3">
             <p className="text-xs font-medium text-foreground">
-              Holepunch P2P pairing URI — pair with the upcoming Phase 3 mobile
-              P2P client.
+              Scan this QR code or paste the URI in bb Mobile → Add Server →
+              Pair with Holepunch P2P.
             </p>
             <p className="text-xs text-muted-foreground">
-              Standard bb Connect QR scanners do not accept bb-p2p:// URIs.
+              Direct peer-to-peer pairing — no cloud relay required.
             </p>
             <QrCodeImage
               value={offer.uri}

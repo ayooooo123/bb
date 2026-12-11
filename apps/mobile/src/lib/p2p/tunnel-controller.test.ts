@@ -1,0 +1,453 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AppStateLike, AppStateStatusLike } from "../realtime/app-state";
+import {
+  BACKGROUND_SUSPEND_GRACE_MS,
+  P2P_LOOPBACK_TOKEN_HEADER,
+  P2P_LOOPBACK_TOKEN_QUERY,
+  appendP2PLoopbackTokenToSocketUrl,
+  createMobileP2PTunnelController,
+  deterministicP2PLocalPort,
+  withP2PLoopbackFetchHeader,
+  type BbHolepunchP2pBridge,
+  type P2PTunnelEvent,
+  type StartP2PTunnelInput,
+  type StartedP2PTunnel,
+} from "./index";
+
+const SAMPLE_SERVER_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+function createFakeAppState(): AppStateLike & {
+  emit(state: AppStateStatusLike): void;
+  listenerCount(): number;
+} {
+  const listeners = new Set<(state: AppStateStatusLike) => void>();
+  return {
+    currentState: "active",
+    addEventListener(_type, handler) {
+      listeners.add(handler);
+      return {
+        remove() {
+          listeners.delete(handler);
+        },
+      };
+    },
+    emit(state) {
+      for (const listener of listeners) listener(state);
+    },
+    listenerCount() {
+      return listeners.size;
+    },
+  };
+}
+
+interface FakeBridgeHarness {
+  bridge: BbHolepunchP2pBridge;
+  available: boolean;
+  warmups: number;
+  suspends: number;
+  resumes: number;
+  networkChanges: number;
+  startedCalls: StartP2PTunnelInput[];
+  stoppedTunnelIds: number[];
+  emitEvent(event: P2PTunnelEvent): void;
+  nextStartImpl: (
+    input: StartP2PTunnelInput,
+    tunnelId: number,
+  ) => Promise<StartedP2PTunnel>;
+}
+
+function createFakeBridge(available = true): FakeBridgeHarness {
+  const listeners = new Set<(event: P2PTunnelEvent) => void>();
+  let nextId = 1;
+  const harness: FakeBridgeHarness = {
+    available,
+    warmups: 0,
+    suspends: 0,
+    resumes: 0,
+    networkChanges: 0,
+    startedCalls: [],
+    stoppedTunnelIds: [],
+    emitEvent(event) {
+      for (const listener of listeners) listener(event);
+    },
+    nextStartImpl: async (input, tunnelId) => ({
+      tunnelId,
+      port: input.localPort,
+      status: "ready",
+      clientPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      deviceId: `dev_${tunnelId}`,
+      loopbackToken: `tok_${tunnelId}`,
+    }),
+    bridge: {
+      isAvailable: () => harness.available,
+      warmup() {
+        harness.warmups += 1;
+      },
+      startTunnel(input) {
+        harness.startedCalls.push(input);
+        const id = nextId;
+        nextId += 1;
+        return harness.nextStartImpl(input, id);
+      },
+      stopTunnel(tunnelId) {
+        harness.stoppedTunnelIds.push(tunnelId);
+      },
+      suspend() {
+        harness.suspends += 1;
+      },
+      resume() {
+        harness.resumes += 1;
+      },
+      networkChanged() {
+        harness.networkChanges += 1;
+      },
+      onTunnelEvent(listener) {
+        listeners.add(listener);
+        return {
+          remove() {
+            listeners.delete(listener);
+          },
+        };
+      },
+    },
+  };
+  return harness;
+}
+
+describe("MobileP2PTunnelController", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("warms up once, starts and reuses tunnels, exposes loopbackToken helpers, and deduplicates concurrent starts", async () => {
+    const fake = createFakeBridge(true);
+    let resolveStart!: (value: StartedP2PTunnel) => void;
+    fake.nextStartImpl = () =>
+      new Promise<StartedP2PTunnel>((resolve) => {
+        resolveStart = resolve;
+      });
+
+    const controller = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+    });
+    controller.warmup();
+    controller.warmup();
+    expect(fake.warmups).toBe(1);
+
+    const p1 = controller.ensureTunnel({ serverPublicKey: SAMPLE_SERVER_KEY });
+    const p2 = controller.ensureTunnel({ serverPublicKey: SAMPLE_SERVER_KEY });
+    expect(fake.startedCalls).toHaveLength(1);
+    const expectedPort = deterministicP2PLocalPort(SAMPLE_SERVER_KEY);
+    expect(fake.startedCalls[0]?.localPort).toBe(expectedPort);
+
+    resolveStart({
+      tunnelId: 1,
+      port: expectedPort,
+      status: "ready",
+      clientPublicKey: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+      deviceId: "dev_1",
+      loopbackToken: "secret_loopback_tok_1",
+    });
+
+    const [t1, t2] = await Promise.all([p1, p2]);
+    expect(t1).toEqual(t2);
+    expect(t1.localBaseUrl).toBe(`http://127.0.0.1:${expectedPort}`);
+    expect(t1.loopbackToken).toBe("secret_loopback_tok_1");
+    expect(
+      controller.getLoopbackTokenForUrl(
+        `http://127.0.0.1:${expectedPort}/api/v1/health`,
+      ),
+    ).toBe("secret_loopback_tok_1");
+    expect(
+      controller.getLoopbackTokenForUrl("https://example.com/api"),
+    ).toBeNull();
+
+    const seenHeaders: Array<string | null> = [];
+    const wrappedFetch = withP2PLoopbackFetchHeader(
+      async (_input, init) => {
+        seenHeaders.push(
+          new Headers(init?.headers).get(P2P_LOOPBACK_TOKEN_HEADER),
+        );
+        return new Response("ok");
+      },
+      (url) => controller.getLoopbackTokenForUrl(url),
+    );
+    await wrappedFetch(`http://127.0.0.1:${expectedPort}/health`);
+    await wrappedFetch("https://example.com/health");
+    expect(seenHeaders).toEqual(["secret_loopback_tok_1", null]);
+
+    const wsWithToken = appendP2PLoopbackTokenToSocketUrl(
+      `ws://127.0.0.1:${expectedPort}/ws?ticket=abc`,
+      controller.getLoopbackTokenForUrl(`ws://127.0.0.1:${expectedPort}/ws`),
+    );
+    expect(
+      new URL(wsWithToken).searchParams.get(P2P_LOOPBACK_TOKEN_QUERY),
+    ).toBe("secret_loopback_tok_1");
+    expect(new URL(wsWithToken).searchParams.get("ticket")).toBe("abc");
+
+    const t3 = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+    });
+    expect(t3.tunnelId).toBe(1);
+    expect(fake.startedCalls).toHaveLength(1);
+
+    controller.dispose();
+    expect(fake.stoppedTunnelIds).toEqual([1]);
+  });
+
+  it("stops an existing tunnel and opens a fresh one when redeeming a pairingSecret", async () => {
+    const fake = createFakeBridge(true);
+    const controller = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+    });
+
+    const first = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      localPort: 51_234,
+    });
+    expect(first.tunnelId).toBe(1);
+
+    const paired = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      pairingSecret: "oneTimeSecret_1234567890",
+      localPort: 51_234,
+    });
+    expect(paired.tunnelId).toBe(2);
+    expect(fake.stoppedTunnelIds).toEqual([1]);
+    expect(fake.startedCalls[1]?.pairingSecret).toBe(
+      "oneTimeSecret_1234567890",
+    );
+    controller.dispose();
+  });
+
+  it("applies the 15s background suspend grace and resumes on foreground", async () => {
+    const fake = createFakeBridge(true);
+    const appState = createFakeAppState();
+    const controller = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+      appState,
+    });
+
+    await controller.ensureTunnel({ serverPublicKey: SAMPLE_SERVER_KEY });
+
+    appState.emit("background");
+    vi.advanceTimersByTime(BACKGROUND_SUSPEND_GRACE_MS - 1_000);
+    expect(fake.suspends).toBe(0);
+    appState.emit("active");
+    vi.advanceTimersByTime(5_000);
+    expect(fake.suspends).toBe(0);
+    expect(controller.isSuspended).toBe(false);
+
+    appState.emit("background");
+    vi.advanceTimersByTime(BACKGROUND_SUSPEND_GRACE_MS);
+    expect(fake.suspends).toBe(1);
+    expect(controller.isSuspended).toBe(true);
+
+    appState.emit("active");
+    expect(fake.resumes).toBe(1);
+    expect(controller.isSuspended).toBe(false);
+
+    controller.dispose();
+    expect(appState.listenerCount()).toBe(0);
+  });
+
+  it("handles fatal worklet termination, cancels in-flight starts on stopTunnelForPeer, and recovers cleanly", async () => {
+    const fake = createFakeBridge(true);
+    const closedEvents: string[] = [];
+    let networkNotifications = 0;
+    const controller = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+      onTunnelClosed: (peerKey, reason) => {
+        closedEvents.push(`${peerKey}:${reason ?? ""}`);
+      },
+      onNetworkChanged: () => {
+        networkNotifications += 1;
+      },
+    });
+
+    const first = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+    });
+    expect(first.tunnelId).toBe(1);
+
+    controller.networkChanged();
+    expect(fake.networkChanges).toBe(1);
+    expect(networkNotifications).toBe(1);
+
+    fake.emitEvent({
+      type: "error",
+      tunnelId: 0,
+      status: "error",
+      code: "worklet_terminated",
+      message: "worklet crashed",
+      fatal: true,
+    });
+    expect(closedEvents).toEqual([`${SAMPLE_SERVER_KEY}:worklet crashed`]);
+    expect(controller.getActiveTunnel(SAMPLE_SERVER_KEY)).toBeNull();
+
+    let resolveCancelled!: (value: StartedP2PTunnel) => void;
+    fake.nextStartImpl = () =>
+      new Promise<StartedP2PTunnel>((resolve) => {
+        resolveCancelled = resolve;
+      });
+    const pending = controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+    });
+    controller.stopTunnelForPeer(SAMPLE_SERVER_KEY);
+    resolveCancelled({
+      tunnelId: 2,
+      port: 52_000,
+      status: "ready",
+      clientPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      deviceId: "dev_2",
+      loopbackToken: "tok_2",
+    });
+    await expect(pending).rejects.toThrow(/cancelled/u);
+    expect(fake.stoppedTunnelIds).toContain(2);
+
+    fake.nextStartImpl = async (input, tunnelId) => ({
+      tunnelId,
+      port: input.localPort,
+      status: "ready",
+      clientPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      deviceId: "dev_recovered",
+      loopbackToken: "tok_recovered",
+    });
+    const recovered = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+    });
+    expect(recovered.tunnelId).toBe(3);
+    expect(recovered.deviceId).toBe("dev_recovered");
+    expect(recovered.loopbackToken).toBe("tok_recovered");
+
+    controller.dispose();
+  });
+
+  it("rejects ensureTunnel when native P2P bridge is unavailable", async () => {
+    const fake = createFakeBridge(false);
+    const controller = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+    });
+    controller.warmup();
+    expect(fake.warmups).toBe(0);
+    await expect(
+      controller.ensureTunnel({ serverPublicKey: SAMPLE_SERVER_KEY }),
+    ).rejects.toThrow(/unavailable/u);
+    controller.dispose();
+  });
+
+  it("strips X-BB-P2P-Token on cross-origin or cross-port redirects and skips https loopback", async () => {
+    const calls: Array<{ url: string; token: string | null }> = [];
+    const baseFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const token = new Headers(init?.headers).get(P2P_LOOPBACK_TOKEN_HEADER);
+      calls.push({ url, token });
+      if (url === "http://127.0.0.1:50100/same-origin") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "/final" },
+        });
+      }
+      if (url === "http://127.0.0.1:50100/cross-origin") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://external.example/leak" },
+        });
+      }
+      if (url === "http://127.0.0.1:50100/cross-port") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "http://127.0.0.1:50200/other" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    };
+
+    const wrapped = withP2PLoopbackFetchHeader(baseFetch, (url) =>
+      url.startsWith("http://127.0.0.1:50100/") ? "secret_loopback_tok" : null,
+    );
+
+    await wrapped("http://127.0.0.1:50100/same-origin");
+    await wrapped("http://127.0.0.1:50100/cross-origin");
+    await wrapped("http://127.0.0.1:50100/cross-port");
+    await wrapped("https://127.0.0.1:50100/tls");
+
+    expect(calls).toEqual([
+      {
+        url: "http://127.0.0.1:50100/same-origin",
+        token: "secret_loopback_tok",
+      },
+      { url: "http://127.0.0.1:50100/final", token: "secret_loopback_tok" },
+      {
+        url: "http://127.0.0.1:50100/cross-origin",
+        token: "secret_loopback_tok",
+      },
+      { url: "https://external.example/leak", token: null },
+      {
+        url: "http://127.0.0.1:50100/cross-port",
+        token: "secret_loopback_tok",
+      },
+      { url: "http://127.0.0.1:50200/other", token: null },
+      { url: "https://127.0.0.1:50100/tls", token: null },
+    ]);
+  });
+
+  it("enforces exact tunnelId ownership in stopTunnelById and notifies onTunnelClosed subscribers", async () => {
+    const fake = createFakeBridge(true);
+    const controller = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+    });
+    const notifications: Array<{
+      peer: string;
+      tunnelId: number;
+      fatal?: boolean;
+    }> = [];
+    const unsubscribe = controller.onTunnelClosed((evt) => {
+      notifications.push({
+        peer: evt.serverPublicKey,
+        tunnelId: evt.tunnelId,
+        ...(evt.fatal === undefined ? {} : { fatal: evt.fatal }),
+      });
+    });
+
+    const first = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+    });
+    expect(first.tunnelId).toBe(1);
+
+    const second = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      pairingSecret: "fresh_secret_1234567890",
+    });
+    expect(second.tunnelId).toBe(2);
+
+    controller.stopTunnelById(SAMPLE_SERVER_KEY, first.tunnelId);
+    expect(controller.getActiveTunnel(SAMPLE_SERVER_KEY)?.tunnelId).toBe(2);
+    expect(fake.stoppedTunnelIds).toEqual([1]);
+
+    fake.emitEvent({
+      type: "error",
+      tunnelId: 0,
+      status: "error",
+      code: "worklet_ipc_closed",
+      message: "P2P worklet IPC closed unexpectedly.",
+      fatal: true,
+    });
+    expect(controller.getActiveTunnel(SAMPLE_SERVER_KEY)).toBeNull();
+    expect(notifications).toEqual([
+      { peer: SAMPLE_SERVER_KEY, tunnelId: 2, fatal: true },
+    ]);
+
+    unsubscribe();
+    controller.dispose();
+  });
+});

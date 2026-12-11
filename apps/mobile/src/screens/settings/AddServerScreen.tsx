@@ -9,6 +9,16 @@ import {
   validateDirectServerUrl,
   type DirectServerCheck,
 } from "@/lib/profiles";
+import type { DirectServerP2P } from "@/lib/profiles/profile";
+import {
+  createP2POnboardingSession,
+  decodeP2PPairingUri,
+  isP2PPairingUri,
+  type P2POnboardingSession,
+  type P2PPairingUriPayload,
+} from "@/lib/p2p";
+import { getMobileP2PTunnelController } from "@/lib/p2p/instance";
+import { P2PScanner } from "@/lib/p2p/P2PScanner";
 import type { DeviceAccessRecord } from "@/lib/device-auth";
 import { getDeviceAccessStore, nativeDeviceCrypto } from "@/lib/native";
 import { describeError } from "@/lib/describe-error";
@@ -28,7 +38,10 @@ type SubmitState =
   | { phase: "pairing"; serverUrl: string }
   | { phase: "saving" };
 
-function defaultLabel(serverUrl: string): string {
+function defaultLabel(serverUrl: string, p2p?: DirectServerP2P | null): string {
+  if (p2p) {
+    return `P2P (${p2p.serverPublicKey.slice(0, 8)})`;
+  }
   try {
     return new URL(serverUrl).host;
   } catch {
@@ -39,7 +52,7 @@ function defaultLabel(serverUrl: string): string {
 const pairingFetch = createMobileFetch((input, init) => fetch(input, init));
 
 const URL_HELP =
-  "Use your server’s LAN or Tailscale address. Your phone must be able to reach it.";
+  "Use your server’s LAN or Tailscale address, or paste a bb-p2p:// pairing URI.";
 
 export function AddServerScreen() {
   const router = useRouter();
@@ -59,6 +72,22 @@ export function AddServerScreen() {
   const [label, setLabel] = useState("");
   const [code, setCode] = useState("");
   const [urlTouched, setUrlTouched] = useState(false);
+  const [scanningP2P, setScanningP2P] = useState(false);
+  const [pendingP2P, setPendingP2P] = useState<DirectServerP2P | null>(
+    repair?.p2p ?? null,
+  );
+  const p2pOnboardingRef = useRef<P2POnboardingSession | null>(null);
+  if (p2pOnboardingRef.current === null) {
+    const deviceName = describeThisDevice();
+    p2pOnboardingRef.current = createP2POnboardingSession({
+      controller: getMobileP2PTunnelController(),
+      crypto: nativeDeviceCrypto,
+      baseFetch: (input, init) => fetch(input, init),
+      wrapMobileFetch: (fetchImpl) => createMobileFetch(fetchImpl),
+      deviceName,
+      deviceLabel: `bb mobile on ${deviceName}`,
+    });
+  }
   const [submit, setSubmit] = useState<SubmitState>(
     repair === null
       ? { phase: "idle" }
@@ -71,9 +100,34 @@ export function AddServerScreen() {
   );
   const labelRef = useRef<TextInputInstance>(null);
 
+  const isP2PInput = isP2PPairingUri(url);
+  const p2pValidation = isP2PInput
+    ? (() => {
+        try {
+          return { ok: true as const, payload: decodeP2PPairingUri(url) };
+        } catch (error) {
+          return {
+            ok: false as const,
+            message: describeError(error),
+          };
+        }
+      })()
+    : null;
   const validation = validateDirectServerUrl(url);
-  const showUrlError = urlTouched && !validation.ok && url.trim().length > 0;
-  const insecure = validation.ok && validation.warning === "insecure-http";
+  const showUrlError =
+    urlTouched &&
+    url.trim().length > 0 &&
+    (p2pValidation !== null ? !p2pValidation.ok : !validation.ok);
+  const urlErrorMessage =
+    p2pValidation !== null && !p2pValidation.ok
+      ? p2pValidation.message
+      : !validation.ok
+        ? validation.message
+        : "";
+  const insecure =
+    p2pValidation === null &&
+    validation.ok &&
+    validation.warning === "insecure-http";
   const busy =
     submit.phase === "probing" ||
     submit.phase === "pairing" ||
@@ -85,6 +139,7 @@ export function AddServerScreen() {
   const save = async (
     serverUrl: string,
     device: DeviceAccessRecord | null,
+    p2p: DirectServerP2P | null = pendingP2P,
   ): Promise<void> => {
     setSubmit({ phase: "saving" });
     const access =
@@ -94,7 +149,10 @@ export function AddServerScreen() {
         await getDeviceAccessStore().write(device.credentialId, device);
       }
       if (repair !== null) {
-        await updateProfile(repair.id, { access });
+        await updateProfile(repair.id, {
+          access,
+          ...(p2p !== null ? { serverUrl, p2p } : {}),
+        });
         if (
           repair.access !== null &&
           repair.access.credentialId !== device?.credentialId
@@ -108,14 +166,19 @@ export function AddServerScreen() {
         const profile = await addProfile({
           mode: "direct",
           serverUrl,
-          label: (trimmedLabel || defaultLabel(serverUrl)).slice(
+          label: (trimmedLabel || defaultLabel(serverUrl, p2p)).slice(
             0,
             PROFILE_LABEL_MAX_LENGTH,
           ),
           access,
+          ...(p2p !== null ? { p2p } : {}),
         });
         await setActiveProfile(profile.id);
         toast.success(`Added ${profile.label}`);
+      }
+      setUrl("");
+      if (p2p !== null) {
+        p2pOnboardingRef.current?.clearPeer(p2p.serverPublicKey);
       }
       router.dismissTo("/");
       if (params.next?.startsWith("/")) router.push(rawPathHref(params.next));
@@ -124,10 +187,13 @@ export function AddServerScreen() {
     }
   };
 
-  const settle = async (check: DirectServerCheck): Promise<void> => {
+  const settle = async (
+    check: DirectServerCheck,
+    p2p: DirectServerP2P | null = pendingP2P,
+  ): Promise<void> => {
     switch (check.kind) {
       case "ready":
-        await save(check.serverUrl, check.device);
+        await save(check.serverUrl, check.device, p2p);
         return;
       case "needs-code":
         setSubmit({
@@ -142,29 +208,106 @@ export function AddServerScreen() {
     }
   };
 
+  const connectP2P = async (payload: P2PPairingUriPayload): Promise<void> => {
+    const controller = getMobileP2PTunnelController();
+    if (!controller.isAvailable()) {
+      setSubmit({
+        phase: "failed",
+        message: "Holepunch P2P transport is not available on this device.",
+      });
+      return;
+    }
+    setScanningP2P(false);
+    setSubmit({ phase: "probing" });
+    try {
+      const result = await p2pOnboardingRef.current!.connectUri(
+        payload,
+        (stage, serverUrl) => {
+          if (stage === "pairing" && serverUrl !== undefined) {
+            setSubmit({ phase: "pairing", serverUrl });
+          } else {
+            setSubmit({ phase: "probing" });
+          }
+        },
+      );
+      setPendingP2P(result.p2p);
+      await settle(result.check, result.p2p);
+    } catch (error) {
+      setSubmit({ phase: "failed", message: describeError(error) });
+    }
+  };
+
   const onSubmit = async () => {
     setUrlTouched(true);
+    if (p2pValidation !== null) {
+      if (!p2pValidation.ok) {
+        setSubmit({ phase: "failed", message: p2pValidation.message });
+        return;
+      }
+      await connectP2P(p2pValidation.payload);
+      return;
+    }
+    if (
+      pendingP2P !== null &&
+      p2pOnboardingRef.current?.getRetained(pendingP2P.serverPublicKey)
+        ?.redeemedDevice !== null &&
+      p2pOnboardingRef.current?.getRetained(pendingP2P.serverPublicKey)
+        ?.redeemedDevice !== undefined
+    ) {
+      setSubmit({ phase: "probing" });
+      try {
+        const result = await p2pOnboardingRef.current.redeemCode(
+          pendingP2P,
+          code,
+        );
+        setPendingP2P(result.p2p);
+        await settle(result.check, result.p2p);
+      } catch (error) {
+        setSubmit({ phase: "failed", message: describeError(error) });
+      }
+      return;
+    }
     if (!validation.ok) {
       setSubmit({ phase: "failed", message: validation.message });
       return;
     }
+    setPendingP2P(null);
     setSubmit({ phase: "probing" });
-    await settle(await checkDirectServer(validation.serverUrl, fetch));
+    await settle(await checkDirectServer(validation.serverUrl, fetch), null);
   };
 
   const onPair = async () => {
     if (submit.phase !== "needs-code") return;
-    const { serverUrl } = submit;
-    setSubmit({ phase: "pairing", serverUrl });
+    setSubmit({ phase: "pairing", serverUrl: submit.serverUrl });
+    if (pendingP2P !== null) {
+      try {
+        const result = await p2pOnboardingRef.current!.redeemCode(
+          pendingP2P,
+          code,
+        );
+        setPendingP2P(result.p2p);
+        await settle(result.check, result.p2p);
+      } catch (error) {
+        setSubmit({ phase: "failed", message: describeError(error) });
+      }
+      return;
+    }
     await settle(
       await pairDirectServer({
-        serverUrl,
+        serverUrl: submit.serverUrl,
         code,
         label: `bb mobile on ${describeThisDevice()}`,
         crypto: nativeDeviceCrypto,
         fetchImpl: pairingFetch,
       }),
+      null,
     );
+  };
+
+  const onP2PScanned = (payload: P2PPairingUriPayload, rawUri: string) => {
+    setUrl(rawUri);
+    setUrlTouched(true);
+    void connectP2P(payload);
   };
 
   return (
@@ -181,6 +324,28 @@ export function AddServerScreen() {
       />
       <GroupedScreen testID="add-server-screen">
         {repair === null ? (
+          <SettingsSection footnote="Pair directly peer-to-peer with no cloud relay using a bb-p2p:// QR code from bb Settings → Holepunch P2P.">
+            <GroupedRow
+              title={
+                scanningP2P ? "Stop P2P QR scanner" : "Pair with Holepunch P2P"
+              }
+              badge={{
+                icon: "GridView",
+                symbol: "qrcode.viewfinder",
+                color: scanningP2P ? colors.gray : colors.green,
+              }}
+              onPress={() => setScanningP2P((value) => !value)}
+              disabled={busy}
+              testID="add-server-p2p-scan"
+            />
+          </SettingsSection>
+        ) : null}
+
+        {repair === null && scanningP2P ? (
+          <P2PScanner active={!busy} onScanned={onP2PScanned} />
+        ) : null}
+
+        {repair === null ? (
           <SettingsSection footnote="Pair through getbb.app from anywhere: scan or type a pairing code from bb Settings → Mobile.">
             <GroupedRow
               title="Connect with bb connect"
@@ -195,7 +360,7 @@ export function AddServerScreen() {
 
         {repair === null ? (
           <SettingsSection
-            title="Server URL"
+            title="Server URL or P2P URI"
             footnote={
               showUrlError ? (
                 <Text
@@ -203,7 +368,7 @@ export function AddServerScreen() {
                   tone="destructive"
                   testID="server-url-error"
                 >
-                  {validation.message}
+                  {urlErrorMessage}
                 </Text>
               ) : insecure ? (
                 <Text
@@ -233,7 +398,7 @@ export function AddServerScreen() {
                   }
                 }}
                 onBlur={() => setUrlTouched(true)}
-                placeholder="https://bb.example.ts.net"
+                placeholder="https://bb.example.ts.net or bb-p2p://..."
                 keyboardType="url"
                 textContentType="URL"
                 autoCapitalize="none"
@@ -255,9 +420,11 @@ export function AddServerScreen() {
                 value={label}
                 onChangeText={setLabel}
                 placeholder={
-                  validation.ok
-                    ? `Label (${defaultLabel(validation.serverUrl)})`
-                    : "Label (optional)"
+                  p2pValidation?.ok
+                    ? `Label (P2P ${p2pValidation.payload.serverPublicKeyB64Url.slice(0, 8)})`
+                    : validation.ok
+                      ? `Label (${defaultLabel(validation.serverUrl)})`
+                      : "Label (optional)"
                 }
                 maxLength={PROFILE_LABEL_MAX_LENGTH}
                 autoCapitalize="words"
