@@ -41,6 +41,7 @@ export {
   appendP2PLoopbackTokenToSocketUrl,
   BACKGROUND_SUSPEND_GRACE_MS,
   createMobileP2PTunnelController,
+  MAX_BACKGROUND_SUSPEND_GRACE_MS,
   MobileP2PTunnelController,
   withP2PLoopbackFetchHeader,
   type ActiveP2PTunnel,

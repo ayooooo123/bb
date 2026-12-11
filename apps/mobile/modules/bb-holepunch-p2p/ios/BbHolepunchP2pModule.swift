@@ -19,6 +19,5 @@ public class BbHolepunchP2pModule: Module {
     Function("resume") {}
     Function("networkChanged") {}
     Function("setRelayThrough") { (_: String?) in }
-    Function("setBackgroundSuspendGraceMs") { (_: Double) in }
   }
 }

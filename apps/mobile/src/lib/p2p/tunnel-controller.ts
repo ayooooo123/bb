@@ -13,6 +13,7 @@ import {
 } from "./deterministic-port";
 
 export const BACKGROUND_SUSPEND_GRACE_MS = 15_000;
+export const MAX_BACKGROUND_SUSPEND_GRACE_MS = 86_400_000;
 const MAX_LOOPBACK_REDIRECTS = 10;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -220,6 +221,7 @@ export class MobileP2PTunnelController {
   private appStateSubscription: { remove(): void } | null = null;
   private backgroundTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeGraceSynced = false;
+  private lastEngineLifecycleSeq = 0;
   private warmedUp = false;
   private suspended = false;
   private disposed = false;
@@ -227,9 +229,13 @@ export class MobileP2PTunnelController {
   constructor(deps: MobileP2PTunnelControllerDeps) {
     this.bridge = deps.bridge;
     const graceMs = deps.suspendGraceMs ?? BACKGROUND_SUSPEND_GRACE_MS;
-    if (!Number.isFinite(graceMs) || graceMs < 0) {
+    if (
+      !Number.isInteger(graceMs) ||
+      graceMs < 0 ||
+      graceMs > MAX_BACKGROUND_SUSPEND_GRACE_MS
+    ) {
       throw new RangeError(
-        "suspendGraceMs must be a finite non-negative number.",
+        `suspendGraceMs must be an integer in range 0..${MAX_BACKGROUND_SUSPEND_GRACE_MS}.`,
       );
     }
     this.suspendGraceMs = graceMs;
@@ -536,20 +542,34 @@ export class MobileP2PTunnelController {
       this.onNetworkChanged?.();
       return;
     }
-    if (event.type === "status" && event.status === "suspended") {
-      this.clearBackgroundTimer();
-      this.suspended = true;
-      return;
-    }
     if (
-      event.type === "status" &&
       event.tunnelId === 0 &&
-      event.status === "reconnecting"
+      event.type === "status" &&
+      this.isBackgroundSuspendManagedNatively()
     ) {
-      this.suspended = false;
+      if (
+        typeof event.lifecycleSeq !== "number" ||
+        !Number.isInteger(event.lifecycleSeq) ||
+        event.lifecycleSeq <= this.lastEngineLifecycleSeq
+      ) {
+        return;
+      }
+      this.lastEngineLifecycleSeq = event.lifecycleSeq;
+      if (event.status === "suspended") {
+        this.clearBackgroundTimer();
+        this.suspended = true;
+      } else if (event.status === "reconnecting" || event.status === "ready") {
+        this.suspended = false;
+      }
       return;
     }
     if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
+      if (
+        typeof event.lifecycleSeq === "number" &&
+        event.lifecycleSeq > this.lastEngineLifecycleSeq
+      ) {
+        this.lastEngineLifecycleSeq = event.lifecycleSeq;
+      }
       this.clearBackgroundTimer();
       this.warmedUp = false;
       this.suspended = false;
@@ -576,7 +596,6 @@ export class MobileP2PTunnelController {
       typeof event.port === "number" &&
       event.port > 0
     ) {
-      this.suspended = false;
       const peerKey = this.peerByTunnelId.get(event.tunnelId);
       if (peerKey !== undefined) {
         const existing = this.activeByPeer.get(peerKey);

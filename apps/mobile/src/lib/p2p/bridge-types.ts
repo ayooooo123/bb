@@ -14,6 +14,8 @@ export interface P2PTunnelEvent {
   type: "ready" | "status" | "error" | "worklet-ready" | "network-changed";
   tunnelId: number;
   status: P2PTunnelStatus;
+  lifecycleSeq?: number;
+  workletGeneration?: number;
   port?: number;
   clientPublicKey?: string;
   deviceId?: string;

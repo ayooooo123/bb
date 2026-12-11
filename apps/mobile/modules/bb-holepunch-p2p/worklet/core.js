@@ -2004,9 +2004,11 @@ function createWorkletEngine(options) {
       }
     }
     state.localSockets.clear();
+    state.localServerPromise = null;
     if (state.localServer) {
       const srv = state.localServer;
       state.localServer = null;
+      state.boundPort = 0;
       try {
         srv.close(() => {});
       } catch {
@@ -2055,15 +2057,71 @@ function createWorkletEngine(options) {
       ) {
         return;
       }
-      void runLifecycle(() => dialTunnel(state));
+      void runLifecycle(() => dialTunnel(state, { force: true }));
     }, delayMs);
     if (typeof state.reconnectTimer.unref === "function") {
       state.reconnectTimer.unref();
     }
   }
 
-  async function dialTunnel(state) {
+  function ensureLoopbackServer(state) {
+    if (state.stopped || engineDestroyed) {
+      return Promise.reject(new Error("Tunnel stopped"));
+    }
+    if (state.localServer !== null && state.boundPort > 0) {
+      return Promise.resolve(state.boundPort);
+    }
+    if (state.localServerPromise !== null) {
+      return state.localServerPromise;
+    }
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      handleIncomingLocalSocket(state, socket);
+    });
+    const bindPromise = listenLoopback(server, state.requestedPort)
+      .then((boundPort) => {
+        if (
+          state.stopped ||
+          engineDestroyed ||
+          !Number.isInteger(boundPort) ||
+          boundPort <= 0
+        ) {
+          try {
+            server.close(() => {});
+          } catch {
+            void 0;
+          }
+          throw new Error("Loopback bind invalidated");
+        }
+        state.localServer = server;
+        state.boundPort = boundPort;
+        return boundPort;
+      })
+      .catch((error) => {
+        try {
+          server.close(() => {});
+        } catch {
+          void 0;
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (state.localServerPromise === bindPromise) {
+          state.localServerPromise = null;
+        }
+      });
+    state.localServerPromise = bindPromise;
+    return bindPromise;
+  }
+
+  async function dialTunnel(state, options = {}) {
+    const force = options.force === true;
     if (state.stopped || engineDestroyed || dhtSuspended || desiredSuspended) {
+      return;
+    }
+    if (
+      !force &&
+      (state.activeDialId !== 0 || (state.tcpMux && state.tcpMux.isOpened))
+    ) {
       return;
     }
 
@@ -2264,34 +2322,18 @@ function createWorkletEngine(options) {
           .whenOpen()
           .then(async () => {
             if (isStale()) return;
-            if (state.localServer === null) {
-              const server = net.createServer(
-                { allowHalfOpen: true },
-                (socket) => {
-                  handleIncomingLocalSocket(state, socket);
-                },
-              );
-              state.localServer = server;
-              const boundPort = await listenLoopback(
-                server,
-                state.requestedPort,
-              );
-              if (isStale()) {
-                try {
-                  server.close(() => {});
-                } catch {
-                  void 0;
-                }
-                return;
-              }
-              state.boundPort = boundPort;
+            const boundPort = await ensureLoopbackServer(state);
+            if (isStale()) return;
+            if (!Number.isInteger(boundPort) || boundPort <= 0) {
+              failOrReconnect("loopback_bind_failed", false);
+              return;
             }
             if (state.connectTimer !== null) {
               clearTimeout(state.connectTimer);
               state.connectTimer = null;
             }
             emitEvent(EVT_TUNNEL_READY, state.tunnelId, {
-              port: state.boundPort,
+              port: boundPort,
               status: "ready",
               clientPublicKey: clientKeypair.publicKeyB64Url,
               deviceId: state.deviceId,
@@ -2401,6 +2443,7 @@ function createWorkletEngine(options) {
       loopbackToken: mintLoopbackToken(),
       deviceId: "",
       localServer: null,
+      localServerPromise: null,
       localSockets: new Set(),
       conn: null,
       ctrlChannel: null,
@@ -2445,12 +2488,12 @@ function createWorkletEngine(options) {
     });
   }
 
-  function reconnectActiveTunnels() {
+  function reconnectActiveTunnels(options = {}) {
     if (desiredSuspended || dhtSuspended || engineDestroyed) return;
     for (const state of Array.from(tunnels.values())) {
       if (!state.stopped && (state.authenticatedOnce || state.pendingStart)) {
         state.reconnectAttempts = 0;
-        void dialTunnel(state);
+        void dialTunnel(state, options);
       }
     }
   }
@@ -2581,7 +2624,7 @@ function createWorkletEngine(options) {
             }
           }
         }
-        reconnectActiveTunnels();
+        reconnectActiveTunnels({ force: true });
       });
       return;
     }

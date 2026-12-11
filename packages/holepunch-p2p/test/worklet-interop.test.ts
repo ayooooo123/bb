@@ -138,6 +138,10 @@ function createWorkletIpcHarness(
   core: WorkletCoreModule,
   storageDir: string,
   bootstrap: readonly string[],
+  overrides?: {
+    net?: typeof net;
+    HyperDHT?: typeof HyperDHT;
+  },
 ) {
   const hostToWorklet = new PassThrough();
   const workletToHost = new PassThrough();
@@ -190,11 +194,11 @@ function createWorkletIpcHarness(
     deps: {
       fs,
       path,
-      net,
+      net: overrides?.net ?? net,
       crypto,
       b4a,
       c,
-      HyperDHT,
+      HyperDHT: overrides?.HyperDHT ?? HyperDHT,
       Protomux,
     },
   });
@@ -865,7 +869,7 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     expect(res.status).toBe(200);
   });
 
-  it("handles duplicate OP_SUSPEND and back-to-back OP_RESUME idempotently without double-dialing", async () => {
+  it("handles duplicate OP_SUSPEND, back-to-back OP_RESUME, and queued OP_RESUME+OP_START_TUNNEL with exact dial counts and server connection transitions", async () => {
     const core = loadWorkletCoreWithoutGlobalProcess();
     const tmpRoot = fs.mkdtempSync(
       path.join(os.tmpdir(), "bb-worklet-idempotent-"),
@@ -894,9 +898,36 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     await p2pServer.start();
     cleanups.push(() => p2pServer.stop());
 
-    const worklet = createWorkletIpcHarness(core, mobileDataDir, [
-      dhtNet.bootstrapAddr,
-    ]);
+    let connectDialCount = 0;
+    const InstrumentedHyperDHT = class extends HyperDHT {
+      override connect(
+        ...args: Parameters<HyperDHT["connect"]>
+      ): ReturnType<HyperDHT["connect"]> {
+        connectDialCount += 1;
+        return super.connect(...args);
+      }
+    } as typeof HyperDHT;
+
+    const waitForCondition = async (
+      predicate: () => boolean,
+      label: string,
+      timeoutMs = 10_000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for ${label}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    };
+
+    const worklet = createWorkletIpcHarness(
+      core,
+      mobileDataDir,
+      [dhtNet.bootstrapAddr],
+      { HyperDHT: InstrumentedHyperDHT },
+    );
     cleanups.push(() => worklet.destroy());
 
     worklet.sendCommand(core.OP_WARMUP, 0);
@@ -917,6 +948,11 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     );
     const port = Number(initialReady.body.port);
     const token = String(initialReady.body.loopbackToken ?? "");
+    expect(connectDialCount).toBe(1);
+    await waitForCondition(
+      () => p2pServer.activeConnectionCount === 1,
+      "initial activeConnectionCount === 1",
+    );
 
     const beforeDoubleSuspend = worklet.cursor();
     worklet.sendCommand(core.OP_SUSPEND, 0);
@@ -928,7 +964,10 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
         evt.body.status === "suspended",
       beforeDoubleSuspend,
     );
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await waitForCondition(
+      () => p2pServer.activeConnectionCount === 0,
+      "suspended activeConnectionCount === 0",
+    );
 
     const suspendedEvents = worklet.events
       .slice(beforeDoubleSuspend)
@@ -939,32 +978,190 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
           evt.body.status === "suspended",
       );
     expect(suspendedEvents).toHaveLength(1);
+    expect(connectDialCount).toBe(1);
 
     const beforeDoubleResume = worklet.cursor();
+    const dialsBeforeDoubleResume = connectDialCount;
     worklet.sendCommand(core.OP_RESUME, 0);
     worklet.sendCommand(core.OP_RESUME, 0);
     await worklet.waitForEvent(
       (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
       beforeDoubleResume,
     );
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await waitForCondition(
+      () => p2pServer.activeConnectionCount === 1,
+      "resumed activeConnectionCount === 1",
+    );
 
+    expect(connectDialCount - dialsBeforeDoubleResume).toBe(1);
     const readyAfterDoubleResume = worklet.events
       .slice(beforeDoubleResume)
       .filter((evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY);
     expect(readyAfterDoubleResume).toHaveLength(1);
 
     const beforeThirdResume = worklet.cursor();
+    const dialsBeforeThirdResume = connectDialCount;
     worklet.sendCommand(core.OP_RESUME, 0);
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    const readyAfterThirdResume = worklet.events
-      .slice(beforeThirdResume)
-      .filter((evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY);
-    expect(readyAfterThirdResume).toHaveLength(0);
-
     const res = await fetch(`http://127.0.0.1:${port}/health`, {
       headers: { [core.LOOPBACK_TOKEN_HEADER]: token },
     });
     expect(res.status).toBe(200);
+    expect(connectDialCount).toBe(dialsBeforeThirdResume);
+    expect(
+      worklet.events
+        .slice(beforeThirdResume)
+        .filter(
+          (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
+        ),
+    ).toHaveLength(0);
+
+    const beforeSuspendForRace = worklet.cursor();
+    worklet.sendCommand(core.OP_SUSPEND, 0);
+    await worklet.waitForEvent(
+      (evt) =>
+        evt.tunnelId === 1 &&
+        evt.op === core.EVT_TUNNEL_STATUS &&
+        evt.body.status === "suspended",
+      beforeSuspendForRace,
+    );
+    await waitForCondition(
+      () => p2pServer.activeConnectionCount === 0,
+      "pre-race activeConnectionCount === 0",
+    );
+
+    const beforeResumeAndStart = worklet.cursor();
+    const dialsBeforeResumeAndStart = connectDialCount;
+    worklet.sendCommand(core.OP_RESUME, 0);
+    worklet.sendCommand(core.OP_START_TUNNEL, 2, {
+      serverPublicKey: p2pServer.publicKeyB64Url,
+      localPort: 0,
+    });
+    await Promise.all([
+      worklet.waitForEvent(
+        (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
+        beforeResumeAndStart,
+      ),
+      worklet.waitForEvent(
+        (evt) => evt.tunnelId === 2 && evt.op === core.EVT_TUNNEL_READY,
+        beforeResumeAndStart,
+      ),
+    ]);
+    await waitForCondition(
+      () => p2pServer.activeConnectionCount === 2,
+      "dual-tunnel activeConnectionCount === 2",
+    );
+    expect(connectDialCount - dialsBeforeResumeAndStart).toBe(2);
+  });
+
+  it("keeps loopback server valid and emits port > 0 when OP_SUSPEND races an in-flight loopback bind", async () => {
+    const core = loadWorkletCoreWithoutGlobalProcess();
+    const tmpRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "bb-worklet-bind-race-"),
+    );
+    const serverDataDir = path.join(tmpRoot, "server");
+    const mobileDataDir = path.join(tmpRoot, "mobile");
+    fs.mkdirSync(serverDataDir, { recursive: true });
+    fs.mkdirSync(mobileDataDir, { recursive: true });
+    cleanups.push(async () => {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    const dhtNet = await LocalDhtNetwork.create();
+    cleanups.push(() => dhtNet.destroy());
+
+    const backend = await startBackendServer();
+    cleanups.push(() => backend.close());
+
+    const p2pServer = new HolepunchP2PServer({
+      dataDir: serverDataDir,
+      targetPort: backend.port,
+      bootstrap: [dhtNet.bootstrapAddr],
+      dhtHost: "127.0.0.1",
+      heartbeatIntervalMs: 60_000,
+    });
+    await p2pServer.start();
+    cleanups.push(() => p2pServer.stop());
+
+    let resolveListenReached!: () => void;
+    const listenReached = new Promise<void>((resolve) => {
+      resolveListenReached = resolve;
+    });
+    let releaseFirstListen!: () => void;
+    const firstListenGate = new Promise<void>((resolve) => {
+      releaseFirstListen = resolve;
+    });
+    let interceptedFirstListen = false;
+
+    const gatedNet = {
+      ...net,
+      createServer: ((...createArgs: Parameters<typeof net.createServer>) => {
+        const server = net.createServer(...createArgs);
+        if (!interceptedFirstListen) {
+          interceptedFirstListen = true;
+          const originalListen = server.listen.bind(server);
+          server.listen = ((...listenArgs: unknown[]) => {
+            resolveListenReached();
+            void firstListenGate.then(() => {
+              (originalListen as (...args: unknown[]) => net.Server)(
+                ...listenArgs,
+              );
+            });
+            return server;
+          }) as typeof server.listen;
+        }
+        return server;
+      }) as typeof net.createServer,
+    };
+
+    const worklet = createWorkletIpcHarness(
+      core,
+      mobileDataDir,
+      [dhtNet.bootstrapAddr],
+      { net: gatedNet },
+    );
+    cleanups.push(() => worklet.destroy());
+
+    worklet.sendCommand(core.OP_WARMUP, 0);
+    await worklet.waitForEvent((evt) => evt.op === core.EVT_WORKLET_READY);
+
+    const offer = p2pServer.createPairingOffer({
+      deviceName: "Bind Race Pixel",
+    });
+
+    worklet.sendCommand(core.OP_START_TUNNEL, 1, {
+      serverPublicKey: p2pServer.publicKeyB64Url,
+      pairingSecret: offer.token.secret,
+      localPort: 0,
+      deviceName: "Bind Race Pixel",
+    });
+
+    await listenReached;
+    const beforeSuspend = worklet.cursor();
+    worklet.sendCommand(core.OP_SUSPEND, 0);
+    await worklet.waitForEvent(
+      (evt) =>
+        evt.tunnelId === 1 &&
+        evt.op === core.EVT_TUNNEL_STATUS &&
+        evt.body.status === "suspended",
+      beforeSuspend,
+    );
+
+    releaseFirstListen();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const beforeResume = worklet.cursor();
+    worklet.sendCommand(core.OP_RESUME, 0);
+    const resumedReady = await worklet.waitForEvent(
+      (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
+      beforeResume,
+    );
+    const boundPort = Number(resumedReady.body.port);
+    const loopbackToken = String(resumedReady.body.loopbackToken ?? "");
+    expect(boundPort).toBeGreaterThan(0);
+
+    const healthRes = await fetch(`http://127.0.0.1:${boundPort}/health`, {
+      headers: { [core.LOOPBACK_TOKEN_HEADER]: loopbackToken },
+    });
+    expect(healthRes.status).toBe(200);
   });
 });

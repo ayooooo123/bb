@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppStateLike, AppStateStatusLike } from "../realtime/app-state";
 import {
   BACKGROUND_SUSPEND_GRACE_MS,
+  MAX_BACKGROUND_SUSPEND_GRACE_MS,
   P2P_LOOPBACK_TOKEN_HEADER,
   P2P_LOOPBACK_TOKEN_QUERY,
   appendP2PLoopbackTokenToSocketUrl,
@@ -269,7 +270,7 @@ describe("MobileP2PTunnelController", () => {
     expect(appState.listenerCount()).toBe(0);
   });
 
-  it("defers the background grace timer to native Kotlin, tracks native suspend status events, and calls resume idempotently on foreground", async () => {
+  it("defers the background grace timer to native Kotlin, tracks sequenced engine status events, ignores stale/per-tunnel events, and calls resume idempotently on foreground", async () => {
     const fake = createFakeBridge(true, {
       handlesBackgroundSuspendNatively: true,
     });
@@ -295,8 +296,32 @@ describe("MobileP2PTunnelController", () => {
 
     fake.emitEvent({
       type: "status",
+      tunnelId: 1,
+      status: "suspended",
+    });
+    expect(controller.isSuspended).toBe(false);
+
+    fake.emitEvent({
+      type: "status",
       tunnelId: 0,
       status: "suspended",
+    });
+    expect(controller.isSuspended).toBe(false);
+
+    fake.emitEvent({
+      type: "status",
+      tunnelId: 0,
+      status: "suspended",
+      lifecycleSeq: 2,
+      workletGeneration: 1,
+    });
+    expect(controller.isSuspended).toBe(true);
+
+    fake.emitEvent({
+      type: "ready",
+      tunnelId: 1,
+      status: "ready",
+      port: 51_234,
     });
     expect(controller.isSuspended).toBe(true);
 
@@ -304,6 +329,24 @@ describe("MobileP2PTunnelController", () => {
       type: "status",
       tunnelId: 0,
       status: "reconnecting",
+      lifecycleSeq: 3,
+      workletGeneration: 1,
+    });
+    expect(controller.isSuspended).toBe(false);
+
+    fake.emitEvent({
+      type: "status",
+      tunnelId: 0,
+      status: "suspended",
+      lifecycleSeq: 1,
+      workletGeneration: 1,
+    });
+    fake.emitEvent({
+      type: "status",
+      tunnelId: 0,
+      status: "suspended",
+      lifecycleSeq: 3,
+      workletGeneration: 1,
     });
     expect(controller.isSuspended).toBe(false);
 
@@ -330,20 +373,40 @@ describe("MobileP2PTunnelController", () => {
     expect(appState.listenerCount()).toBe(0);
   });
 
-  it("rejects negative or non-finite suspendGraceMs", () => {
-    const fake = createFakeBridge(true);
-    expect(() =>
-      createMobileP2PTunnelController({
-        bridge: fake.bridge,
-        suspendGraceMs: -1,
-      }),
-    ).toThrow(RangeError);
-    expect(() =>
-      createMobileP2PTunnelController({
-        bridge: fake.bridge,
-        suspendGraceMs: Number.NaN,
-      }),
-    ).toThrow(RangeError);
+  it("validates suspendGraceMs integer range [0, 86_400_000] and accepts boundary values", () => {
+    const fake = createFakeBridge(true, {
+      handlesBackgroundSuspendNatively: true,
+    });
+    for (const invalid of [
+      -1,
+      1.5,
+      MAX_BACKGROUND_SUSPEND_GRACE_MS + 1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      expect(() =>
+        createMobileP2PTunnelController({
+          bridge: fake.bridge,
+          suspendGraceMs: invalid,
+        }),
+      ).toThrow(RangeError);
+    }
+
+    const immediate = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+      suspendGraceMs: 0,
+    });
+    const maxGrace = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+      suspendGraceMs: MAX_BACKGROUND_SUSPEND_GRACE_MS,
+    });
+    expect(fake.configuredGraceMsCalls).toEqual([
+      0,
+      MAX_BACKGROUND_SUSPEND_GRACE_MS,
+    ]);
+    immediate.dispose();
+    maxGrace.dispose();
   });
 
   it("handles fatal worklet termination, cancels in-flight starts on stopTunnelForPeer, and recovers cleanly", async () => {

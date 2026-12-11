@@ -8,10 +8,14 @@ export type P2PTunnelStatus =
   | "closed"
   | "error";
 
+export const MAX_BACKGROUND_SUSPEND_GRACE_MS = 86_400_000;
+
 export interface P2PTunnelEvent {
   type: "ready" | "status" | "error" | "worklet-ready" | "network-changed";
   tunnelId: number;
   status: P2PTunnelStatus;
+  lifecycleSeq?: number;
+  workletGeneration?: number;
   port?: number;
   clientPublicKey?: string;
   deviceId?: string;
@@ -91,12 +95,18 @@ export function handlesBackgroundSuspendNatively(): boolean {
 }
 
 export function setBackgroundSuspendGraceMs(graceMs: number): void {
-  if (!Number.isFinite(graceMs) || graceMs < 0) {
+  if (
+    !Number.isInteger(graceMs) ||
+    graceMs < 0 ||
+    graceMs > MAX_BACKGROUND_SUSPEND_GRACE_MS
+  ) {
     throw new RangeError(
-      "backgroundSuspendGraceMs must be a finite non-negative number.",
+      `backgroundSuspendGraceMs must be an integer in range 0..${MAX_BACKGROUND_SUSPEND_GRACE_MS}.`,
     );
   }
-  NativeBbHolepunchP2p?.setBackgroundSuspendGraceMs?.(graceMs);
+  if (handlesBackgroundSuspendNatively()) {
+    NativeBbHolepunchP2p?.setBackgroundSuspendGraceMs?.(graceMs);
+  }
 }
 
 export function warmup(): void {
