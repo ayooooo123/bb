@@ -77,6 +77,11 @@ export const BUILTIN_PLUGINS = [
     defaultEnabled: false,
   },
   {
+    name: "holepunch-p2p",
+    pluginId: "bb--holepunch-p2p",
+    defaultEnabled: true,
+  },
+  {
     name: "environment-project-checkout",
     pluginId: "environment-project-checkout",
     defaultEnabled: true,

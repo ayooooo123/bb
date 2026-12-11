@@ -46,11 +46,24 @@ export const PLUGIN_SERVER_EXTERNALS: readonly string[] = [
 
 const PLUGIN_SDK_SUBPATH_FILTER = /^@get-bb\/plugin-sdk\//;
 const PLUGIN_SDK_SUBPATH_RESOLVE_MARK = "bb-server-sdk-subpath";
+const PLUGIN_NATIVE_EXTERNAL_RESOLVE_MARK = "bb-server-native-external";
 const PLUGIN_RUNTIME_FALLBACK_RESOLVE_MARK = "bb-server-runtime-fallback";
 const PLUGIN_SOURCE_BOUNDARY_RESOLVE_MARK = "bb-server-source-boundary";
 const PLUGIN_BUNDLED_DEPENDENCY_MARK = "bb-server-bundled-dependency";
 const BARE_PACKAGE_FILTER = /^[^./]|^@[^/]+\/[^/]+/;
 const FILE_IMPORT_FILTER = /^(?:\.{1,2}\/|\/)/;
+const NATIVE_PLUGIN_SERVER_EXTERNALS = new Set([
+  "hyperdht",
+  "udx-native",
+  "sodium-native",
+]);
+
+function isNativePluginExternal(specifier: string): boolean {
+  const pkg = specifier.startsWith("@")
+    ? specifier.split("/").slice(0, 2).join("/")
+    : (specifier.split("/")[0] ?? "");
+  return NATIVE_PLUGIN_SERVER_EXTERNALS.has(pkg);
+}
 
 interface PluginServerConfig {
   serverEntry: string;
@@ -267,6 +280,31 @@ export async function buildPluginServer(
                 };
               },
             );
+            build.onResolve({ filter: BARE_PACKAGE_FILTER }, async (args) => {
+              if (
+                args.kind === "entry-point" ||
+                args.pluginData === PLUGIN_NATIVE_EXTERNAL_RESOLVE_MARK ||
+                !isNativePluginExternal(args.path)
+              ) {
+                return undefined;
+              }
+              if (options.fallbackResolve === undefined) {
+                return { path: args.path, external: true };
+              }
+              const installed = await build.resolve(args.path, {
+                resolveDir: args.resolveDir,
+                kind: args.kind,
+                importer: args.importer,
+                pluginData: PLUGIN_NATIVE_EXTERNAL_RESOLVE_MARK,
+              });
+              if (installed.errors.length === 0 && installed.path !== "") {
+                return { path: installed.path, external: true };
+              }
+              const fallback = options.fallbackResolve(args.path);
+              return fallback === undefined
+                ? { path: args.path, external: true }
+                : { path: fallback, external: true };
+            });
             build.onResolve({ filter: BARE_PACKAGE_FILTER }, async (args) => {
               if (
                 args.kind === "entry-point" ||

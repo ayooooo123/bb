@@ -19,6 +19,7 @@
     "bb-plugin-concurrency-limit": "workspace:*",
     "bb-plugin-bb-ai": "workspace:*",
     "bb-plugin-connect": "workspace:*",
+    "bb-plugin-bb--holepunch-p2p": "workspace:*",
     "bb-plugin-custom-instructions": "workspace:*",
     "bb-plugin-drafts": "workspace:*",
     "bb-plugin-bulk-reply": "workspace:*",

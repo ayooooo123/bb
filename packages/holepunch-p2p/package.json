@@ -1,0 +1,34 @@
+{
+  "name": "@bb/holepunch-p2p",
+  "version": "0.0.1",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
+    "lint": "oxlint src test",
+    "test": "vitest run --config vitest.config.ts"
+  },
+  "dependencies": {
+    "b4a": "^1.9.0",
+    "compact-encoding": "^3.7.1",
+    "hyperdht": "^6.37.0",
+    "protomux": "^3.13.1"
+  },
+  "devDependencies": {
+    "@bb/tsconfig": "workspace:*",
+    "@types/node": "^22.20.5",
+    "@types/ws": "^8.18.2",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^5.1.2",
+    "ws": "^8.23.1"
+  }
+}

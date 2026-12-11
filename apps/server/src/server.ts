@@ -106,6 +106,7 @@ import {
   resolveRequestAccessRoute,
   resolveRequestAppSurface,
 } from "./request-context.js";
+import { isRemoteP2PRequest } from "./p2p-ingress.js";
 import {
   accessProblemMessage,
   getRequestAccess,
@@ -812,6 +813,13 @@ export function createApp(
     }
   });
   app.use("/internal/*", async (context, next) => {
+    if (isRemoteP2PRequest(context)) {
+      throw new ApiError(
+        403,
+        "p2p_internal_route_forbidden",
+        "Internal server routes are not accessible over P2P",
+      );
+    }
     const normalizedPath = normalizeInternalAuthPath(context.req.path);
     if (normalizedPath === "/internal/hosts/enroll-key") {
       return next();
