@@ -6,7 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
 import { loadServerConfig } from "@bb/config/server";
-import { getPluginMarketplace, upsertPluginMarketplace } from "@bb/db";
+import {
+  getPluginMarketplace,
+  setPluginMarketplaceEnabled,
+  upsertPluginMarketplace,
+} from "@bb/db";
 import { createMigratedConnection } from "@bb/db/testing";
 import { CURATED_PLUGIN_MARKETPLACE_NAME } from "@bb/server-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -533,12 +537,8 @@ describe("zero-cloud egress defaults", () => {
           id: "upstream-demo",
           displayName: "Upstream Demo",
           description: "Pre-existing curated listing from an upstream DB.",
-          screenshots: [
-            {
-              url: "./screenshots/upstream-demo.png",
-              alt: "Upstream screenshot",
-            },
-          ],
+          icon: "Zap",
+          screenshots: ["./screenshots/upstream-demo/demo.png"],
           author: { name: "Upstream", github: "upstream" },
           source: {
             git: {
@@ -565,6 +565,35 @@ describe("zero-cloud egress defaults", () => {
       lastAttemptedRefreshAt: null,
       lastError: null,
     });
+
+    const optedInCatalog = createPluginCatalogService({
+      db,
+      appVersion: "0.52.0",
+      marketplaceUrl: "https://getbb.app/marketplace/v2/marketplace.json",
+      dataDir,
+      plugins: {
+        installOfficialPlugin: async () => {
+          throw new Error("unexpected official plugin install");
+        },
+        installCatalogPlugin: async () => {
+          throw new Error("unexpected catalog plugin install");
+        },
+        resolveCatalogNpmSource: async () => ({
+          outcome: "unavailable",
+          detail: "disabled in decloud test",
+        }),
+      },
+    });
+    const optedInResults = await optedInCatalog.search("upstream-demo");
+    expect(optedInResults).toHaveLength(1);
+    expect(optedInResults[0]).toMatchObject({
+      entryId: "upstream-demo",
+      marketplace: CURATED_PLUGIN_MARKETPLACE_NAME,
+      screenshots: [
+        "https://getbb.app/marketplace/v2/screenshots/upstream-demo/demo.png",
+      ],
+    });
+    optedInCatalog.stopPeriodicRefresh();
 
     const catalog = createPluginCatalogService({
       db,
@@ -642,6 +671,94 @@ describe("zero-cloud egress defaults", () => {
         getPluginMarketplace(db, CURATED_PLUGIN_MARKETPLACE_NAME),
       ).toBeDefined();
       expect(tripwire.blockedAttempts).toEqual([]);
+    } finally {
+      catalog.stopPeriodicRefresh();
+      vi.useRealTimers();
+      db.$client.close();
+    }
+  });
+
+  it("refreshes a stale custom marketplace only once when re-enabled while periodic refresh is active", async () => {
+    const db = createMigratedConnection();
+    const customManifest = {
+      schemaVersion: 2,
+      name: "acme-plugins",
+      displayName: "Acme Plugins",
+      plugins: [
+        {
+          id: "acme-widget",
+          displayName: "Acme Widget",
+          description: "Custom marketplace plugin.",
+          icon: "Zap",
+          author: { name: "Acme", github: "acme" },
+          source: {
+            git: {
+              url: "https://github.com/example/acme-widget.git",
+              ref: "v1.0.0",
+            },
+          },
+        },
+      ],
+    };
+    const staleAttemptAt = Date.now() - 4 * 60 * 60 * 1_000;
+    upsertPluginMarketplace(db, {
+      name: "acme-plugins",
+      sourceKind: "https",
+      manifestUrl: "https://acme.test/marketplace.json",
+      sourceGitRef: null,
+      sourceGitSubdirectory: null,
+      sourceGitCommit: null,
+      manifestJson: JSON.stringify(customManifest),
+      statsJson: null,
+      etag: null,
+      lastModified: null,
+      lastSuccessfulRefreshAt: staleAttemptAt,
+      lastAttemptedRefreshAt: staleAttemptAt,
+      lastError: null,
+    });
+    setPluginMarketplaceEnabled(db, "acme-plugins", false);
+
+    let fetchCount = 0;
+    const catalog = createPluginCatalogService({
+      db,
+      appVersion: "0.52.0",
+      marketplaceUrl: "",
+      dataDir,
+      fetch: async () => {
+        fetchCount += 1;
+        return new Response(JSON.stringify(customManifest), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      plugins: {
+        installOfficialPlugin: async () => {
+          throw new Error("unexpected official plugin install");
+        },
+        installCatalogPlugin: async () => {
+          throw new Error("unexpected catalog plugin install");
+        },
+        resolveCatalogNpmSource: async () => ({
+          outcome: "unavailable",
+          detail: "disabled in decloud test",
+        }),
+      },
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      catalog.startPeriodicRefresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchCount).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      await catalog.setMarketplaceEnabled("acme-plugins", true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetchCount).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000);
+      expect(fetchCount).toBe(2);
     } finally {
       catalog.stopPeriodicRefresh();
       vi.useRealTimers();

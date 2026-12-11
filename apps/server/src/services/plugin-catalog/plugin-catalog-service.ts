@@ -225,6 +225,7 @@ export function createPluginCatalogService(deps: {
 
   const withLock = createKeyedLock<string>();
   const ADD_LOCK_KEY = "\0add";
+  const inFlightRefreshes = new Set<string>();
   let cancelPeriodic: (() => void) | null = null;
   let periodicStopped = true;
 
@@ -802,40 +803,45 @@ export function createPluginCatalogService(deps: {
     name: string,
     attemptedAt: number,
   ): Promise<PluginMarketplaceRefreshResult> {
-    return withLock(name, async () => {
-      const row = requireRow(name);
-      if (!row.enabled || isCuratedDisabled(row)) {
-        return {
-          name,
-          ok: false,
-          error: `marketplace "${name}" is disabled`,
-          marketplace: marketplaceView(row),
-        };
-      }
-      try {
-        await performRefresh(row, attemptedAt);
-        return {
-          name,
-          ok: true,
-          error: null,
-          marketplace: marketplaceView(requireRow(name)),
-        };
-      } catch (error) {
-        const message = marketplaceErrorMessage(error);
-        recordPluginMarketplaceRefreshFailure(
-          deps.db,
-          name,
-          attemptedAt,
-          message,
-        );
-        return {
-          name,
-          ok: false,
-          error: message,
-          marketplace: marketplaceView(requireRow(name)),
-        };
-      }
-    });
+    inFlightRefreshes.add(name);
+    try {
+      return await withLock(name, async () => {
+        const row = requireRow(name);
+        if (!row.enabled || isCuratedDisabled(row)) {
+          return {
+            name,
+            ok: false,
+            error: `marketplace "${name}" is disabled`,
+            marketplace: marketplaceView(row),
+          };
+        }
+        try {
+          await performRefresh(row, attemptedAt);
+          return {
+            name,
+            ok: true,
+            error: null,
+            marketplace: marketplaceView(requireRow(name)),
+          };
+        } catch (error) {
+          const message = marketplaceErrorMessage(error);
+          recordPluginMarketplaceRefreshFailure(
+            deps.db,
+            name,
+            attemptedAt,
+            message,
+          );
+          return {
+            name,
+            ok: false,
+            error: message,
+            marketplace: marketplaceView(requireRow(name)),
+          };
+        }
+      });
+    } finally {
+      inFlightRefreshes.delete(name);
+    }
   }
 
   async function refreshMarketplaces(args?: {
@@ -858,7 +864,9 @@ export function createPluginCatalogService(deps: {
     if (periodicStopped) return;
     cancelPeriodic?.();
     const remote = enabledMarketplaces().filter(
-      (row) => row.name !== BUNDLED_MARKETPLACE_NAME,
+      (row) =>
+        row.name !== BUNDLED_MARKETPLACE_NAME &&
+        !inFlightRefreshes.has(row.name),
     );
     if (remote.length === 0) {
       cancelPeriodic = null;
@@ -1283,14 +1291,17 @@ export function createPluginCatalogService(deps: {
         return true;
       });
       if (changed && enabled && name !== BUNDLED_MARKETPLACE_NAME) {
+        void refreshOne(name, Date.now())
+          .then((result) => {
+            if (!result.ok) {
+              deps.warn?.(
+                `${name} catalog refresh after enabling failed: ${result.error ?? "unknown error"}`,
+              );
+            }
+          })
+          .finally(scheduleNextPeriodicRefresh);
+      } else if (changed && !enabled) {
         scheduleNextPeriodicRefresh();
-        void refreshOne(name, Date.now()).then((result) => {
-          if (!result.ok) {
-            deps.warn?.(
-              `${name} catalog refresh after enabling failed: ${result.error ?? "unknown error"}`,
-            );
-          }
-        });
       }
       return marketplaceView(requireRow(name));
     },

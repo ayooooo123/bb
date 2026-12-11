@@ -36,7 +36,7 @@ const EXCLUDED_PATH_RE =
   /\.(?:test|spec|stories)\.[cm]?[jt]sx?$|\.(?:md|mdx|ndjson|snap)$|(?:^|\/)(?:node_modules|dist|build|generated|bundled-types|test|tests|__tests__|__fixtures__|fixtures|__snapshots__|\.ladle|e2e|scripts)\//iu;
 
 const CLOUD_URL_RE =
-  /(?:https?:\/\/)?(?:[a-z0-9*.-]*\.)?(?:getbb\.app|vibecodethis\.site|posthog\.com|exp\.host|registry\.npmjs\.org\/bb-app|github\.com\/get-bb\/bb\/releases|api\.github\.com\/repos\/get-bb\/bb\/releases)(?:\/[^\s"'`<>)}\],$]*)?/giu;
+  /(?:https?:\/\/)?(?:[a-z0-9*.-]*\.)?(?:getbb\.app|vibecodethis\.site|posthog\.com|exp\.host|registry\.npmjs\.org\/bb-app|github\.com\/get-bb\/bb\/releases|api\.github\.com\/repos\/get-bb\/bb\/releases)(?:[:/?#][^\s"'`<>)}\],$]*)?/giu;
 
 const DISABLED_CLOUD_PLUGINS = ["bb-account", "bb-ai", "connect"];
 
@@ -66,8 +66,133 @@ function normalizePath(filePath) {
   return filePath.split("\\").join("/");
 }
 
-function normalizeMatchedEndpoint(raw) {
-  return raw.replace(/[.,;:!?]+$/u, "");
+export function stripJsComments(source) {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  const templateBraceDepths = [];
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : "";
+
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      } else {
+        out += " ";
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        out += "  ";
+        i += 2;
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inSingle) {
+      out += ch;
+      if (ch === "\\" && i + 1 < n) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+
+    if (inDouble) {
+      out += ch;
+      if (ch === "\\" && i + 1 < n) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+
+    if (inTemplate) {
+      out += ch;
+      if (ch === "\\" && i + 1 < n) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        out += "{";
+        inTemplate = false;
+        templateBraceDepths.push(1);
+        i += 2;
+        continue;
+      }
+      if (ch === "`") inTemplate = false;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      out += "  ";
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      out += "  ";
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inTemplate = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (templateBraceDepths.length > 0) {
+      if (ch === "{") {
+        templateBraceDepths[templateBraceDepths.length - 1] += 1;
+      } else if (ch === "}") {
+        templateBraceDepths[templateBraceDepths.length - 1] -= 1;
+        if (templateBraceDepths[templateBraceDepths.length - 1] === 0) {
+          templateBraceDepths.pop();
+          inTemplate = true;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return out;
 }
 
 function runGit(root, args) {
@@ -149,7 +274,9 @@ export function loadAllowlist(root) {
 }
 
 export function parseBuiltinPlugins(root) {
-  const source = readFileSync(path.join(root, BUILTIN_REGISTRY_PATH), "utf8");
+  const source = stripJsComments(
+    readFileSync(path.join(root, BUILTIN_REGISTRY_PATH), "utf8"),
+  );
   const match = source.match(
     /export\s+const\s+BUILTIN_PLUGINS\s*=\s*\[([\s\S]*?)\]\.map/u,
   );
@@ -172,7 +299,9 @@ export function parseBuiltinPlugins(root) {
 }
 
 function checkDefaultInvariants(root, builtinPlugins, errors) {
-  const envVarsSource = readFileSync(path.join(root, ENV_VARS_PATH), "utf8");
+  const envVarsSource = stripJsComments(
+    readFileSync(path.join(root, ENV_VARS_PATH), "utf8"),
+  );
   if (
     !/export\s+const\s+DEFAULT_BB_TELEMETRY\s*=\s*false\s*;/u.test(
       envVarsSource,
@@ -216,9 +345,8 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     }
   }
 
-  const providerSource = readFileSync(
-    path.join(root, DESKTOP_UPDATE_PROVIDER_PATH),
-    "utf8",
+  const providerSource = stripJsComments(
+    readFileSync(path.join(root, DESKTOP_UPDATE_PROVIDER_PATH), "utf8"),
   );
   if (
     !/export\s+const\s+BB_ALLOW_UPSTREAM_AUTO_UPDATE_ENV\s*=\s*"BB_ALLOW_UPSTREAM_AUTO_UPDATE"\s*;/u.test(
@@ -236,9 +364,8 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     );
   }
 
-  const autoUpdateSource = readFileSync(
-    path.join(root, DESKTOP_AUTO_UPDATE_PATH),
-    "utf8",
+  const autoUpdateSource = stripJsComments(
+    readFileSync(path.join(root, DESKTOP_AUTO_UPDATE_PATH), "utf8"),
   );
   if (
     !/if\s*\(\s*!isUpstreamDesktopAutoUpdateAllowed\(\s*args\.env\s*\)\s*\)\s*\{\s*return\s+false\s*;/u.test(
@@ -250,9 +377,8 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     );
   }
 
-  const appVersionSource = readFileSync(
-    path.join(root, APP_VERSION_PATH),
-    "utf8",
+  const appVersionSource = stripJsComments(
+    readFileSync(path.join(root, APP_VERSION_PATH), "utf8"),
   );
   if (
     !/export\s+const\s+BB_ALLOW_UPSTREAM_VERSION_CHECK_ENV\s*=\s*"BB_ALLOW_UPSTREAM_VERSION_CHECK"\s*;/u.test(
@@ -267,9 +393,8 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     );
   }
 
-  const mobileReleasesSource = readFileSync(
-    path.join(root, MOBILE_RELEASES_PATH),
-    "utf8",
+  const mobileReleasesSource = stripJsComments(
+    readFileSync(path.join(root, MOBILE_RELEASES_PATH), "utf8"),
   );
   if (
     !/export\s+const\s+BB_ALLOW_UPSTREAM_MOBILE_RELEASES_ENV\s*=\s*"BB_ALLOW_UPSTREAM_MOBILE_RELEASES"\s*;/u.test(
@@ -284,9 +409,8 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     );
   }
 
-  const catalogServiceSource = readFileSync(
-    path.join(root, PLUGIN_CATALOG_SERVICE_PATH),
-    "utf8",
+  const catalogServiceSource = stripJsComments(
+    readFileSync(path.join(root, PLUGIN_CATALOG_SERVICE_PATH), "utf8"),
   );
   if (
     !/function\s+isCuratedDisabled\b[\s\S]{0,160}?curatedManifestUrls\s*===\s*null\s*&&\s*row\.name\s*===\s*CURATED_PLUGIN_MARKETPLACE_NAME/u.test(
@@ -301,9 +425,8 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     );
   }
 
-  const pushSenderSource = readFileSync(
-    path.join(root, PUSH_SENDER_PATH),
-    "utf8",
+  const pushSenderSource = stripJsComments(
+    readFileSync(path.join(root, PUSH_SENDER_PATH), "utf8"),
   );
   if (
     !/export\s+const\s+BB_ALLOW_EXPO_PUSH_ENV\s*=\s*"BB_ALLOW_EXPO_PUSH"\s*;/u.test(
@@ -407,7 +530,7 @@ function scanCloudUrls(root, defaultEnabledPlugins, allowlistByFile, errors) {
     const hits = [];
     for (let i = 0; i < lines.length; i += 1) {
       for (const match of lines[i].matchAll(CLOUD_URL_RE)) {
-        hits.push({ line: i + 1, text: normalizeMatchedEndpoint(match[0]) });
+        hits.push({ line: i + 1, text: match[0] });
       }
     }
     if (hits.length > 0) {
