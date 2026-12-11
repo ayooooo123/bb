@@ -36,7 +36,7 @@ const EXCLUDED_PATH_RE =
   /\.(?:test|spec|stories)\.[cm]?[jt]sx?$|\.(?:md|mdx|ndjson|snap)$|(?:^|\/)(?:node_modules|dist|build|generated|bundled-types|test|tests|__tests__|__fixtures__|fixtures|__snapshots__|\.ladle|e2e|scripts)\//iu;
 
 const CLOUD_URL_RE =
-  /(?:https?:\/\/)?(?:[a-z0-9*.-]*\.)?(?:getbb\.app|vibecodethis\.site|posthog\.com|exp\.host|registry\.npmjs\.org\/bb-app|github\.com\/get-bb\/bb\/releases|api\.github\.com\/repos\/get-bb\/bb\/releases)(?:[:/?#][^\s"'`<>)}\],$]*)?/giu;
+  /(?:https?:\/\/)?(?:[a-z0-9*.-]*\.)?(?:getbb\.app|vibecodethis\.site|posthog\.com|exp\.host|registry\.npmjs\.org\/bb-app|github\.com\/get-bb\/bb\/releases|api\.github\.com\/repos\/get-bb\/bb\/releases)(?:[:/?#][^\s"'`<>)}\]$]*)?/giu;
 
 const DISABLED_CLOUD_PLUGINS = ["bb-account", "bb-ai", "connect"];
 
@@ -352,15 +352,15 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     !/export\s+const\s+BB_ALLOW_UPSTREAM_AUTO_UPDATE_ENV\s*=\s*"BB_ALLOW_UPSTREAM_AUTO_UPDATE"\s*;/u.test(
       providerSource,
     ) ||
-    !/return\s+env\[BB_ALLOW_UPSTREAM_AUTO_UPDATE_ENV\]\s*===\s*"1"\s*;/u.test(
+    !/export\s+function\s+isUpstreamDesktopAutoUpdateAllowed\s*\([^)]*\)\s*:\s*boolean\s*\{\s*return\s+env\[BB_ALLOW_UPSTREAM_AUTO_UPDATE_ENV\]\s*===\s*"1"\s*;\s*\}/u.test(
       providerSource,
     ) ||
-    !/if\s*\(\s*!isUpstreamDesktopAutoUpdateAllowed\(\s*args\.env\s*\)\s*\)\s*\{\s*return\s*\{\s*autoUpdate:\s*false\s*,\s*versionCheck:\s*false\s*\}\s*;/u.test(
+    !/export\s+function\s+resolveDesktopUpdateSupport\s*\([^)]*\)\s*:\s*DesktopUpdateSupport\s*\{\s*if\s*\(\s*!isUpstreamDesktopAutoUpdateAllowed\(\s*args\.env\s*\)\s*\)\s*\{\s*return\s*\{\s*autoUpdate:\s*false\s*,\s*versionCheck:\s*false\s*\}\s*;\s*\}/u.test(
       providerSource,
     )
   ) {
     errors.push(
-      `${DESKTOP_UPDATE_PROVIDER_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_AUTO_UPDATE guard in resolveDesktopUpdateSupport.`,
+      `${DESKTOP_UPDATE_PROVIDER_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_AUTO_UPDATE guard at the entry of resolveDesktopUpdateSupport.`,
     );
   }
 
@@ -368,12 +368,12 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     readFileSync(path.join(root, DESKTOP_AUTO_UPDATE_PATH), "utf8"),
   );
   if (
-    !/if\s*\(\s*!isUpstreamDesktopAutoUpdateAllowed\(\s*args\.env\s*\)\s*\)\s*\{\s*return\s+false\s*;/u.test(
+    !/export\s+function\s+shouldEnableDesktopAutoUpdate\s*\([^)]*\)\s*:\s*boolean\s*\{\s*if\s*\(\s*!isUpstreamDesktopAutoUpdateAllowed\(\s*args\.env\s*\)\s*\)\s*\{\s*return\s+false\s*;\s*\}/u.test(
       autoUpdateSource,
     )
   ) {
     errors.push(
-      `${DESKTOP_AUTO_UPDATE_PATH} [decloud-guard] Expected active fail-closed isUpstreamDesktopAutoUpdateAllowed guard in shouldEnableDesktopAutoUpdate.`,
+      `${DESKTOP_AUTO_UPDATE_PATH} [decloud-guard] Expected active fail-closed isUpstreamDesktopAutoUpdateAllowed guard at the entry of shouldEnableDesktopAutoUpdate.`,
     );
   }
 
@@ -384,12 +384,12 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     !/export\s+const\s+BB_ALLOW_UPSTREAM_VERSION_CHECK_ENV\s*=\s*"BB_ALLOW_UPSTREAM_VERSION_CHECK"\s*;/u.test(
       appVersionSource,
     ) ||
-    !/env\[BB_ALLOW_UPSTREAM_VERSION_CHECK_ENV\]\s*!==\s*"1"[\s\S]{0,80}?return\s+baseResponse\s*;/u.test(
+    !/async\s+getSystemVersion\s*\([^)]*\)\s*:\s*Promise<SystemVersionResponse>\s*\{\s*const\s+baseResponse\s*:\s*SystemVersionResponse\s*=\s*\{[\s\S]{0,400}?\}\s*;\s*if\s*\(\s*config\.isDevelopment\s*\|\|\s*installKind\s*===\s*"source"\s*\|\|\s*env\[BB_ALLOW_UPSTREAM_VERSION_CHECK_ENV\]\s*!==\s*"1"\s*\)\s*\{\s*return\s+baseResponse\s*;\s*\}/u.test(
       appVersionSource,
     )
   ) {
     errors.push(
-      `${APP_VERSION_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_VERSION_CHECK guard returning baseResponse.`,
+      `${APP_VERSION_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_VERSION_CHECK guard at the entry of getSystemVersion.`,
     );
   }
 
@@ -400,12 +400,12 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     !/export\s+const\s+BB_ALLOW_UPSTREAM_MOBILE_RELEASES_ENV\s*=\s*"BB_ALLOW_UPSTREAM_MOBILE_RELEASES"\s*;/u.test(
       mobileReleasesSource,
     ) ||
-    !/if\s*\(\s*env\[BB_ALLOW_UPSTREAM_MOBILE_RELEASES_ENV\]\s*!==\s*"1"\s*\)\s*\{\s*return\s+Promise\.resolve\(\{\s*android:\s*null\s*\}\)\s*;/u.test(
+    !/export\s+function\s+createMobileAppReleaseService\s*\([^)]*\)\s*\{[\s\S]{0,200}?return\s*\(\s*\)\s*=>\s*\{\s*if\s*\(\s*env\[BB_ALLOW_UPSTREAM_MOBILE_RELEASES_ENV\]\s*!==\s*"1"\s*\)\s*\{\s*return\s+Promise\.resolve\(\{\s*android:\s*null\s*\}\)\s*;\s*\}/u.test(
       mobileReleasesSource,
     )
   ) {
     errors.push(
-      `${MOBILE_RELEASES_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_MOBILE_RELEASES guard returning { android: null }.`,
+      `${MOBILE_RELEASES_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_MOBILE_RELEASES guard at the entry of createMobileAppReleaseService.`,
     );
   }
 
@@ -413,15 +413,15 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     readFileSync(path.join(root, PLUGIN_CATALOG_SERVICE_PATH), "utf8"),
   );
   if (
-    !/function\s+isCuratedDisabled\b[\s\S]{0,160}?curatedManifestUrls\s*===\s*null\s*&&\s*row\.name\s*===\s*CURATED_PLUGIN_MARKETPLACE_NAME/u.test(
+    !/function\s+isCuratedDisabled\s*\([^)]*\)\s*:\s*boolean\s*\{\s*return\s*\(\s*curatedManifestUrls\s*===\s*null\s*&&\s*row\.name\s*===\s*CURATED_PLUGIN_MARKETPLACE_NAME\s*\)\s*;\s*\}/u.test(
       catalogServiceSource,
     ) ||
-    !/orderedMarketplaces\(\)[\s\S]{0,120}?\.filter\(\s*\(row\)\s*=>\s*!isCuratedDisabled\(row\)\s*\)/u.test(
+    !/function\s+orderedMarketplaces\s*\(\s*\)\s*:\s*PluginMarketplaceRow\[\]\s*\{\s*return\s+listPluginMarketplaces\(deps\.db\)\s*\.filter\(\s*\(row\)\s*=>\s*!isCuratedDisabled\(row\)\s*\)/u.test(
       catalogServiceSource,
     )
   ) {
     errors.push(
-      `${PLUGIN_CATALOG_SERVICE_PATH} [decloud-guard] Expected active isCuratedDisabled exclusion in orderedMarketplaces when marketplaceUrl is empty.`,
+      `${PLUGIN_CATALOG_SERVICE_PATH} [decloud-guard] Expected active isCuratedDisabled exclusion at the entry of orderedMarketplaces.`,
     );
   }
 
@@ -432,18 +432,18 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     !/export\s+const\s+BB_ALLOW_EXPO_PUSH_ENV\s*=\s*"BB_ALLOW_EXPO_PUSH"\s*;/u.test(
       pushSenderSource,
     ) ||
-    !/return\s+env\[BB_ALLOW_EXPO_PUSH_ENV\]\s*===\s*"1"\s*;/u.test(
+    !/export\s+function\s+isExpoPushAllowed\s*\([^)]*\)\s*:\s*boolean\s*\{\s*return\s+env\[BB_ALLOW_EXPO_PUSH_ENV\]\s*===\s*"1"\s*;\s*\}/u.test(
       pushSenderSource,
     ) ||
-    !/function\s+sendBatch\b[\s\S]{0,140}?if\s*\(\s*!isExpoPushAllowed\(env\)\s*\)/u.test(
+    !/async\s+function\s+sendBatch\s*\([^)]*\)\s*:\s*Promise<BatchResult>\s*\{\s*if\s*\(\s*!isExpoPushAllowed\(env\)\s*\)\s*\{\s*return\s*\{/u.test(
       pushSenderSource,
     ) ||
-    !/function\s+sweepExpoReceipts\b[\s\S]{0,120}?if\s*\(\s*!running\s*\|\|\s*!isExpoPushAllowed\(env\)\s*\)\s*return\s*;/u.test(
+    !/async\s+function\s+sweepExpoReceipts\s*\(\s*\)\s*:\s*Promise<void>\s*\{\s*if\s*\(\s*!running\s*\|\|\s*!isExpoPushAllowed\(env\)\s*\)\s*return\s*;/u.test(
       pushSenderSource,
     )
   ) {
     errors.push(
-      `${PUSH_SENDER_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_EXPO_PUSH guards in sendBatch and sweepExpoReceipts.`,
+      `${PUSH_SENDER_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_EXPO_PUSH guards at the entry of sendBatch and sweepExpoReceipts.`,
     );
   }
 

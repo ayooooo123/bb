@@ -225,8 +225,9 @@ export function createPluginCatalogService(deps: {
 
   const withLock = createKeyedLock<string>();
   const ADD_LOCK_KEY = "\0add";
-  const inFlightRefreshes = new Set<string>();
+  const inFlightRefreshCounts = new Map<string, number>();
   let cancelPeriodic: (() => void) | null = null;
+  let periodicRunning = false;
   let periodicStopped = true;
 
   function seedBundledMarketplace(refreshedAt: number): void {
@@ -803,7 +804,7 @@ export function createPluginCatalogService(deps: {
     name: string,
     attemptedAt: number,
   ): Promise<PluginMarketplaceRefreshResult> {
-    inFlightRefreshes.add(name);
+    inFlightRefreshCounts.set(name, (inFlightRefreshCounts.get(name) ?? 0) + 1);
     try {
       return await withLock(name, async () => {
         const row = requireRow(name);
@@ -840,7 +841,15 @@ export function createPluginCatalogService(deps: {
         }
       });
     } finally {
-      inFlightRefreshes.delete(name);
+      const remaining = (inFlightRefreshCounts.get(name) ?? 1) - 1;
+      if (remaining <= 0) {
+        inFlightRefreshCounts.delete(name);
+        if (!periodicRunning && name !== BUNDLED_MARKETPLACE_NAME) {
+          scheduleNextPeriodicRefresh();
+        }
+      } else {
+        inFlightRefreshCounts.set(name, remaining);
+      }
     }
   }
 
@@ -860,13 +869,29 @@ export function createPluginCatalogService(deps: {
     return results;
   }
 
+  async function refreshMarketplacesForPeriodic(
+    attemptedAt: number,
+  ): Promise<PluginMarketplaceRefreshResult[]> {
+    const results: PluginMarketplaceRefreshResult[] = [];
+    for (const row of enabledMarketplaces()) {
+      if (
+        row.name !== BUNDLED_MARKETPLACE_NAME &&
+        inFlightRefreshCounts.has(row.name)
+      ) {
+        continue;
+      }
+      results.push(await refreshOne(row.name, attemptedAt));
+    }
+    return results;
+  }
+
   function scheduleNextPeriodicRefresh(): void {
-    if (periodicStopped) return;
+    if (periodicStopped || periodicRunning) return;
     cancelPeriodic?.();
     const remote = enabledMarketplaces().filter(
       (row) =>
         row.name !== BUNDLED_MARKETPLACE_NAME &&
-        !inFlightRefreshes.has(row.name),
+        !inFlightRefreshCounts.has(row.name),
     );
     if (remote.length === 0) {
       cancelPeriodic = null;
@@ -894,13 +919,14 @@ export function createPluginCatalogService(deps: {
   }
 
   function runPeriodicRefresh(): void {
-    if (periodicStopped) return;
+    if (periodicStopped || periodicRunning) return;
     cancelPeriodic = null;
     if (isServerMoveFrozen(deps.db)) {
       schedulePeriodicRefresh(SERVER_MOVE_FROZEN_RETRY_MS);
       return;
     }
-    void refreshMarketplaces()
+    periodicRunning = true;
+    void refreshMarketplacesForPeriodic(Date.now())
       .then((results) => {
         for (const result of results) {
           if (result.ok) continue;
@@ -914,7 +940,10 @@ export function createPluginCatalogService(deps: {
           `periodic catalog refresh failed: ${marketplaceErrorMessage(error)}`,
         );
       })
-      .finally(scheduleNextPeriodicRefresh);
+      .finally(() => {
+        periodicRunning = false;
+        scheduleNextPeriodicRefresh();
+      });
   }
 
   function resolveEntry(
@@ -1291,15 +1320,13 @@ export function createPluginCatalogService(deps: {
         return true;
       });
       if (changed && enabled && name !== BUNDLED_MARKETPLACE_NAME) {
-        void refreshOne(name, Date.now())
-          .then((result) => {
-            if (!result.ok) {
-              deps.warn?.(
-                `${name} catalog refresh after enabling failed: ${result.error ?? "unknown error"}`,
-              );
-            }
-          })
-          .finally(scheduleNextPeriodicRefresh);
+        void refreshOne(name, Date.now()).then((result) => {
+          if (!result.ok) {
+            deps.warn?.(
+              `${name} catalog refresh after enabling failed: ${result.error ?? "unknown error"}`,
+            );
+          }
+        });
       } else if (changed && !enabled) {
         scheduleNextPeriodicRefresh();
       }

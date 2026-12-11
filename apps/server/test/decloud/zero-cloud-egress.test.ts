@@ -765,4 +765,168 @@ describe("zero-cloud egress defaults", () => {
       db.$client.close();
     }
   });
+
+  it("avoids duplicate refreshes on concurrent periodic overlap and preserves periodic scheduling when disabling another source mid-refresh", async () => {
+    const db = createMigratedConnection();
+    const makeManifest = (name: string, pluginId: string) => ({
+      schemaVersion: 2,
+      name,
+      displayName: name,
+      plugins: [
+        {
+          id: pluginId,
+          displayName: pluginId,
+          description: "Custom marketplace plugin.",
+          icon: "Zap",
+          author: { name: "Acme", github: "acme" },
+          source: {
+            git: {
+              url: `https://github.com/example/${pluginId}.git`,
+              ref: "v1.0.0",
+            },
+          },
+        },
+      ],
+    });
+    const acmeManifest = makeManifest("acme-plugins", "acme-widget");
+    const betaManifest = makeManifest("beta-plugins", "beta-widget");
+    const now = Date.now();
+    upsertPluginMarketplace(db, {
+      name: "acme-plugins",
+      sourceKind: "https",
+      manifestUrl: "https://acme.test/marketplace.json",
+      sourceGitRef: null,
+      sourceGitSubdirectory: null,
+      sourceGitCommit: null,
+      manifestJson: JSON.stringify(acmeManifest),
+      statsJson: null,
+      etag: null,
+      lastModified: null,
+      lastSuccessfulRefreshAt: now - 60 * 60 * 1_000,
+      lastAttemptedRefreshAt: now - 60 * 60 * 1_000,
+      lastError: null,
+    });
+    upsertPluginMarketplace(db, {
+      name: "beta-plugins",
+      sourceKind: "https",
+      manifestUrl: "https://beta.test/marketplace.json",
+      sourceGitRef: null,
+      sourceGitSubdirectory: null,
+      sourceGitCommit: null,
+      manifestJson: JSON.stringify(betaManifest),
+      statsJson: null,
+      etag: null,
+      lastModified: null,
+      lastSuccessfulRefreshAt: now - 60 * 60 * 1_000,
+      lastAttemptedRefreshAt: now - 60 * 60 * 1_000,
+      lastError: null,
+    });
+
+    const fetchCounts = { acme: 0, beta: 0 };
+    const acmeGate: {
+      release: (() => void) | null;
+      started: (() => void) | null;
+    } = { release: null, started: null };
+    const waitForAcmeFetchStart = () =>
+      new Promise<void>((resolve) => {
+        acmeGate.started = resolve;
+      });
+    const releaseAcmeFetch = () => {
+      const release = acmeGate.release;
+      acmeGate.release = null;
+      release?.();
+    };
+    let holdNextAcmeFetch = false;
+
+    const catalog = createPluginCatalogService({
+      db,
+      appVersion: "0.52.0",
+      marketplaceUrl: "",
+      dataDir,
+      fetch: async (url) => {
+        if (url.includes("acme.test")) {
+          fetchCounts.acme += 1;
+          if (holdNextAcmeFetch) {
+            holdNextAcmeFetch = false;
+            const started = acmeGate.started;
+            acmeGate.started = null;
+            started?.();
+            await new Promise<void>((resolve) => {
+              acmeGate.release = resolve;
+            });
+          }
+          return new Response(JSON.stringify(acmeManifest), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        fetchCounts.beta += 1;
+        return new Response(JSON.stringify(betaManifest), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      plugins: {
+        installOfficialPlugin: async () => {
+          throw new Error("unexpected official plugin install");
+        },
+        installCatalogPlugin: async () => {
+          throw new Error("unexpected catalog plugin install");
+        },
+        resolveCatalogNpmSource: async () => ({
+          outcome: "unavailable",
+          detail: "disabled in decloud test",
+        }),
+      },
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      catalog.startPeriodicRefresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchCounts).toEqual({ acme: 1, beta: 1 });
+      expect(vi.getTimerCount()).toBe(1);
+
+      holdNextAcmeFetch = true;
+      const startedOverlap = waitForAcmeFetchStart();
+      const manualOverlap = catalog.refreshMarketplaces({
+        name: "acme-plugins",
+      });
+      await startedOverlap;
+      expect(fetchCounts.acme).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000);
+      expect(fetchCounts.beta).toBe(2);
+      expect(fetchCounts.acme).toBe(2);
+
+      releaseAcmeFetch();
+      await manualOverlap;
+      expect(fetchCounts.acme).toBe(2);
+      expect(vi.getTimerCount()).toBe(1);
+
+      holdNextAcmeFetch = true;
+      const startedDisableOverlap = waitForAcmeFetchStart();
+      const manualDuringDisable = catalog.refreshMarketplaces({
+        name: "acme-plugins",
+      });
+      await startedDisableOverlap;
+      expect(fetchCounts.acme).toBe(3);
+
+      await catalog.setMarketplaceEnabled("beta-plugins", false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      releaseAcmeFetch();
+      await manualDuringDisable;
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000);
+      expect(fetchCounts.acme).toBe(4);
+      expect(fetchCounts.beta).toBe(2);
+    } finally {
+      releaseAcmeFetch();
+      catalog.stopPeriodicRefresh();
+      vi.useRealTimers();
+      db.$client.close();
+    }
+  });
 });
