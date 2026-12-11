@@ -192,9 +192,14 @@
     "apps/server/src/services/system/app-version.ts",
     "apps/server/test/app/mobile-app-releases.test.ts",
     "apps/server/test/system/app-version.test.ts",
+    "packages/bundled-plugins/package.json",
     "packages/config/src/env-vars.ts",
+    "plugins/bb-official.json",
     "plugins/push-notifications/sender.ts",
     "plugins/push-notifications/server.test.ts",
-    "plugins/push-notifications/server.ts"
+    "plugins/push-notifications/server.ts",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "turbo.json"
   ]
 }
