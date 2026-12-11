@@ -323,12 +323,21 @@ export function createPluginCatalogService(deps: {
     }
   }
 
+  function isCuratedDisabled(row: Pick<PluginMarketplaceRow, "name">): boolean {
+    return (
+      curatedManifestUrls === null &&
+      row.name === CURATED_PLUGIN_MARKETPLACE_NAME
+    );
+  }
+
   function orderedMarketplaces(): PluginMarketplaceRow[] {
-    return listPluginMarketplaces(deps.db).sort((left, right) => {
-      const rankDifference =
-        marketplaceRank(left.name) - marketplaceRank(right.name);
-      return rankDifference || left.name.localeCompare(right.name);
-    });
+    return listPluginMarketplaces(deps.db)
+      .filter((row) => !isCuratedDisabled(row))
+      .sort((left, right) => {
+        const rankDifference =
+          marketplaceRank(left.name) - marketplaceRank(right.name);
+        return rankDifference || left.name.localeCompare(right.name);
+      });
   }
 
   function enabledMarketplaces(): PluginMarketplaceRow[] {
@@ -337,6 +346,9 @@ export function createPluginCatalogService(deps: {
 
   function requireEnabledRow(name: string): PluginMarketplaceRow {
     const row = requireRow(name);
+    if (isCuratedDisabled(row)) {
+      throw new Error(`marketplace "${name}" is disabled`);
+    }
     if (!row.enabled) {
       throw new Error(
         `marketplace "${name}" is disabled; enable it with \`bb marketplace enable ${name}\``,
@@ -547,6 +559,15 @@ export function createPluginCatalogService(deps: {
         ? {}
         : { storedScreenshots: args.storedScreenshots }),
     });
+    const sanitizedMetadata =
+      curatedManifestUrls === null && row.name === BUNDLED_MARKETPLACE_NAME
+        ? {
+            ...metadata,
+            screenshots: metadata.screenshots.filter((url) =>
+              url.startsWith("/"),
+            ),
+          }
+        : metadata;
     const overview = entryOverview(entry, deps.warn);
     const publisherLabel = marketplacePublisherLabel({
       marketplaceName: row.name,
@@ -563,7 +584,7 @@ export function createPluginCatalogService(deps: {
       description: manifest?.description ?? entry.description,
       icon: manifest?.branding.icon ?? entryIconName(entry),
       ...iconAsset,
-      ...metadata,
+      ...sanitizedMetadata,
       ...(overview === undefined ? {} : { overview }),
       collections: [...args.collections],
       source: entrySourceDisplay(entry),
@@ -783,7 +804,7 @@ export function createPluginCatalogService(deps: {
   ): Promise<PluginMarketplaceRefreshResult> {
     return withLock(name, async () => {
       const row = requireRow(name);
-      if (!row.enabled) {
+      if (!row.enabled || isCuratedDisabled(row)) {
         return {
           name,
           ok: false,
@@ -840,7 +861,7 @@ export function createPluginCatalogService(deps: {
       (row) => row.name !== BUNDLED_MARKETPLACE_NAME,
     );
     if (remote.length === 0) {
-      schedulePeriodicRefresh(MARKETPLACE_REFRESH_INTERVAL_MS);
+      cancelPeriodic = null;
       return;
     }
     const attempts = remote.map((row) => row.lastAttemptedRefreshAt);
@@ -1096,6 +1117,7 @@ export function createPluginCatalogService(deps: {
     refreshMarketplaces,
 
     async icon(marketplace, entryId) {
+      if (isCuratedDisabled({ name: marketplace })) return undefined;
       const row = getPluginMarketplaceIcon(deps.db, marketplace, entryId);
       if (row !== undefined) {
         return {
@@ -1123,7 +1145,8 @@ export function createPluginCatalogService(deps: {
           };
     },
 
-    screenshot(marketplace, entryId, position) {
+    async screenshot(marketplace, entryId, position) {
+      if (isCuratedDisabled({ name: marketplace })) return undefined;
       return readStoredMarketplaceScreenshot(
         deps.dataDir,
         marketplace,
@@ -1203,6 +1226,7 @@ export function createPluginCatalogService(deps: {
             await storeScreenshots(name, materialized.commit, screenshots);
           }
           deps.notifyCatalogChanged?.();
+          scheduleNextPeriodicRefresh();
           return marketplaceView(requireRow(name));
         } finally {
           await materialized.dispose();
@@ -1242,6 +1266,9 @@ export function createPluginCatalogService(deps: {
     },
 
     async setMarketplaceEnabled(name, enabled) {
+      if (isCuratedDisabled({ name })) {
+        throw new Error(`marketplace "${name}" is disabled`);
+      }
       const changed = await withLock(name, async () => {
         const row = requireRow(name);
         if (!enabled && name === BUNDLED_MARKETPLACE_NAME) {
@@ -1256,6 +1283,7 @@ export function createPluginCatalogService(deps: {
         return true;
       });
       if (changed && enabled && name !== BUNDLED_MARKETPLACE_NAME) {
+        scheduleNextPeriodicRefresh();
         void refreshOne(name, Date.now()).then((result) => {
           if (!result.ok) {
             deps.warn?.(
@@ -1276,10 +1304,10 @@ export function createPluginCatalogService(deps: {
           index,
         ]),
       );
-      const curatedRow = getPluginMarketplace(
-        deps.db,
-        CURATED_PLUGIN_MARKETPLACE_NAME,
-      );
+      const curatedRow =
+        curatedManifestUrls === null
+          ? undefined
+          : getPluginMarketplace(deps.db, CURATED_PLUGIN_MARKETPLACE_NAME);
       const curatedInstalls = installCountsFromStatsJson(
         curatedRow?.statsJson ?? null,
         (message) => deps.warn?.(message),

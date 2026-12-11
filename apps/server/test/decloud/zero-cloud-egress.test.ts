@@ -1,12 +1,15 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
-import { isIP } from "node:net";
+import net, { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import tls from "node:tls";
 import { loadServerConfig } from "@bb/config/server";
+import { getPluginMarketplace, upsertPluginMarketplace } from "@bb/db";
 import { createMigratedConnection } from "@bb/db/testing";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CURATED_PLUGIN_MARKETPLACE_NAME } from "@bb/server-contract";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMobileAppReleaseService } from "../../src/services/install/mobile-app-releases.js";
 import { createPluginCatalogService } from "../../src/services/plugin-catalog/plugin-catalog-service.js";
 import { BUILTIN_PLUGINS } from "../../src/services/plugins/builtin-registry.js";
@@ -39,9 +42,13 @@ function normalizeHostString(raw: string): string {
   return trimmed;
 }
 
-function extractHostnames(
-  target: string | URL | http.RequestOptions | undefined,
-): string[] {
+interface HostOptionsLike {
+  host?: unknown;
+  hostname?: unknown;
+  servername?: unknown;
+}
+
+function extractHostnames(target: unknown): string[] {
   if (!target) {
     return [];
   }
@@ -55,17 +62,30 @@ function extractHostnames(
   if (target instanceof URL) {
     return [normalizeHostString(target.hostname)];
   }
+  if (Array.isArray(target)) {
+    return extractHostnames(target[0]);
+  }
+  if (typeof target !== "object") {
+    return [];
+  }
+  const options = target as HostOptionsLike;
   const hosts: string[] = [];
   if (
-    typeof target.hostname === "string" &&
-    target.hostname.trim().length > 0
+    typeof options.hostname === "string" &&
+    options.hostname.trim().length > 0
   ) {
-    hosts.push(normalizeHostString(target.hostname));
+    hosts.push(normalizeHostString(options.hostname));
   }
-  if (typeof target.host === "string" && target.host.trim().length > 0) {
-    hosts.push(normalizeHostString(target.host));
+  if (typeof options.host === "string" && options.host.trim().length > 0) {
+    hosts.push(normalizeHostString(options.host));
   }
-  return hosts;
+  if (
+    typeof options.servername === "string" &&
+    options.servername.trim().length > 0
+  ) {
+    hosts.push(normalizeHostString(options.servername));
+  }
+  return [...new Set(hosts)];
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -106,11 +126,12 @@ function installCloudEgressTripwire(): CloudEgressTripwire {
   const origHttpsRequest = https.request;
   const origHttpGet = http.get;
   const origHttpsGet = https.get;
+  const origHttpAgentCreateConnection = http.Agent.prototype.createConnection;
+  const origHttpsAgentCreateConnection = https.Agent.prototype.createConnection;
+  const origTlsConnect = tls.connect;
+  const origSocketConnect = net.Socket.prototype.connect;
 
-  const checkTarget = (
-    label: string,
-    target: string | URL | http.RequestOptions | undefined,
-  ): void => {
+  const checkTarget = (label: string, target: unknown): void => {
     for (const hostname of extractHostnames(target)) {
       if (!isLoopbackHost(hostname)) {
         const entry = `${label}:${hostname}`;
@@ -212,6 +233,92 @@ function installCloudEgressTripwire(): CloudEgressTripwire {
   wrapNodeRequest(https, "request", "https.request", origHttpsRequest);
   wrapNodeRequest(https, "get", "https.get", origHttpsGet);
 
+  setProp(
+    http.Agent.prototype,
+    "createConnection",
+    function wrappedHttpAgentCreateConnection(
+      this: http.Agent,
+      options: unknown,
+      callback?: unknown,
+    ) {
+      checkTarget("http.Agent.createConnection", options);
+      return (
+        origHttpAgentCreateConnection as (
+          this: http.Agent,
+          opts: unknown,
+          cb?: unknown,
+        ) => unknown
+      ).call(this, options, callback);
+    },
+  );
+
+  setProp(
+    https.Agent.prototype,
+    "createConnection",
+    function wrappedHttpsAgentCreateConnection(
+      this: https.Agent,
+      options: unknown,
+      callback?: unknown,
+    ) {
+      checkTarget("https.Agent.createConnection", options);
+      return (
+        origHttpsAgentCreateConnection as (
+          this: https.Agent,
+          opts: unknown,
+          cb?: unknown,
+        ) => unknown
+      ).call(this, options, callback);
+    },
+  );
+
+  setProp(
+    tls,
+    "connect",
+    function wrappedTlsConnect(
+      this: unknown,
+      ...connectArgs: unknown[]
+    ): tls.TLSSocket {
+      const [first, second] = connectArgs;
+      if (typeof first === "number") {
+        if (typeof second === "string") {
+          checkTarget("tls.connect", second);
+        } else if (typeof second === "object" && second !== null) {
+          checkTarget("tls.connect", second);
+        }
+      } else {
+        checkTarget("tls.connect", first);
+      }
+      return (origTlsConnect as (...args: unknown[]) => tls.TLSSocket).apply(
+        this,
+        connectArgs,
+      );
+    },
+  );
+
+  setProp(
+    net.Socket.prototype,
+    "connect",
+    function wrappedSocketConnect(
+      this: net.Socket,
+      ...connectArgs: unknown[]
+    ): net.Socket {
+      const [first, second] = connectArgs;
+      if (typeof first === "number") {
+        if (typeof second === "string") {
+          checkTarget("net.Socket.connect", second);
+        }
+      } else if (typeof first === "object" && first !== null) {
+        checkTarget("net.Socket.connect", first);
+      }
+      return (
+        origSocketConnect as (
+          this: net.Socket,
+          ...args: unknown[]
+        ) => net.Socket
+      ).apply(this, connectArgs);
+    },
+  );
+
   return {
     blockedAttempts,
     restore() {
@@ -220,6 +327,18 @@ function installCloudEgressTripwire(): CloudEgressTripwire {
       setProp(http, "get", origHttpGet);
       setProp(https, "request", origHttpsRequest);
       setProp(https, "get", origHttpsGet);
+      setProp(
+        http.Agent.prototype,
+        "createConnection",
+        origHttpAgentCreateConnection,
+      );
+      setProp(
+        https.Agent.prototype,
+        "createConnection",
+        origHttpsAgentCreateConnection,
+      );
+      setProp(tls, "connect", origTlsConnect);
+      setProp(net.Socket.prototype, "connect", origSocketConnect);
     },
   };
 }
@@ -238,35 +357,83 @@ describe("zero-cloud egress defaults", () => {
     await rm(dataDir, { recursive: true, force: true });
   });
 
-  it("blocks outbound cloud hosts as a positive control for the tripwire", async () => {
+  it("blocks outbound cloud hosts across fetch, node http/https, and real marketplace HTTPS transport", async () => {
     await expect(
       fetch("https://getbb.app/api/telemetry/v1/batch"),
     ).rejects.toThrow("Cloud egress tripwire blocked non-loopback request");
     await expect(fetch("https://us.i.posthog.com/capture")).rejects.toThrow(
       "Cloud egress tripwire blocked non-loopback request",
     );
-    await expect(
-      fetch("https://registry.npmjs.org/bb-app/latest"),
-    ).rejects.toThrow("Cloud egress tripwire blocked non-loopback request");
-    await expect(
-      fetch(
-        "https://github.com/get-bb/bb/releases/download/android-testing/latest.json",
-      ),
-    ).rejects.toThrow("Cloud egress tripwire blocked non-loopback request");
     expect(() => http.request({ hostname: "exp.host", path: "/" })).toThrow(
       "Cloud egress tripwire blocked non-loopback request",
     );
     expect(() =>
-      https.request({ hostname: "api.github.com", path: "/" }),
+      tls.connect({ host: "exp.host", port: 443, servername: "exp.host" }),
     ).toThrow("Cloud egress tripwire blocked non-loopback request");
-    expect(tripwire.blockedAttempts).toEqual([
-      "fetch:getbb.app",
-      "fetch:us.i.posthog.com",
-      "fetch:registry.npmjs.org",
-      "fetch:github.com",
-      "http.request:exp.host",
-      "https.request:api.github.com",
-    ]);
+
+    const optedInVersion = createAppVersionService({
+      installKind: "npm",
+      sourceCommit: null,
+      config: { appVersion: "0.52.0", isDevelopment: false },
+      env: { BB_ALLOW_UPSTREAM_VERSION_CHECK: "1" },
+      logger: testLogger,
+    });
+    const versionResponse = await optedInVersion.getSystemVersion({
+      forceRefresh: true,
+    });
+    expect(versionResponse.latestVersion).toBeNull();
+
+    const optedInMobileReleases = createMobileAppReleaseService({
+      BB_ALLOW_UPSTREAM_MOBILE_RELEASES: "1",
+    });
+    expect(await optedInMobileReleases()).toEqual({ android: null });
+
+    const db = createMigratedConnection();
+    try {
+      const catalog = createPluginCatalogService({
+        db,
+        appVersion: "0.52.0",
+        marketplaceUrl: "https://getbb.app/marketplace/v2/marketplace.json",
+        dataDir,
+        plugins: {
+          installOfficialPlugin: async () => {
+            throw new Error("unexpected official plugin install");
+          },
+          installCatalogPlugin: async () => {
+            throw new Error("unexpected catalog plugin install");
+          },
+          resolveCatalogNpmSource: async () => ({
+            outcome: "unavailable",
+            detail: "disabled in decloud test",
+          }),
+        },
+      });
+      const refreshResults = await catalog.refreshMarketplaces({
+        name: CURATED_PLUGIN_MARKETPLACE_NAME,
+      });
+      expect(refreshResults[0]?.ok).toBe(false);
+      expect(refreshResults[0]?.error).toContain(
+        "Cloud egress tripwire blocked non-loopback request",
+      );
+      catalog.stopPeriodicRefresh();
+    } finally {
+      db.$client.close();
+    }
+
+    expect(tripwire.blockedAttempts).toContain("fetch:getbb.app");
+    expect(tripwire.blockedAttempts).toContain("fetch:us.i.posthog.com");
+    expect(tripwire.blockedAttempts).toContain("http.request:exp.host");
+    expect(tripwire.blockedAttempts).toContain("tls.connect:exp.host");
+    expect(tripwire.blockedAttempts).toContain("fetch:registry.npmjs.org");
+    expect(tripwire.blockedAttempts).toContain("fetch:github.com");
+    expect(
+      tripwire.blockedAttempts.some(
+        (attempt) =>
+          attempt === "https.Agent.createConnection:getbb.app" ||
+          attempt === "tls.connect:getbb.app" ||
+          attempt === "net.Socket.connect:getbb.app",
+      ),
+    ).toBe(true);
   });
 
   it("keeps server defaults, telemetry, version check, mobile releases, marketplace, and builtin plugins free of cloud egress", async () => {
@@ -353,5 +520,132 @@ describe("zero-cloud egress defaults", () => {
     }
 
     expect(tripwire.blockedAttempts).toEqual([]);
+  });
+
+  it("excludes pre-existing curated marketplace rows on upgraded DBs with zero scheduled refreshes, zero egress, and no leaked screenshot URLs", async () => {
+    const db = createMigratedConnection();
+    const prePopulatedManifest = {
+      schemaVersion: 2,
+      name: CURATED_PLUGIN_MARKETPLACE_NAME,
+      displayName: "BB Community",
+      plugins: [
+        {
+          id: "upstream-demo",
+          displayName: "Upstream Demo",
+          description: "Pre-existing curated listing from an upstream DB.",
+          screenshots: [
+            {
+              url: "./screenshots/upstream-demo.png",
+              alt: "Upstream screenshot",
+            },
+          ],
+          author: { name: "Upstream", github: "upstream" },
+          source: {
+            git: {
+              url: "https://github.com/example/upstream-demo.git",
+              ref: "v1.0.0",
+            },
+          },
+        },
+      ],
+    };
+
+    upsertPluginMarketplace(db, {
+      name: CURATED_PLUGIN_MARKETPLACE_NAME,
+      sourceKind: "https",
+      manifestUrl: "https://getbb.app/marketplace/v2/marketplace.json",
+      sourceGitRef: null,
+      sourceGitSubdirectory: null,
+      sourceGitCommit: null,
+      manifestJson: JSON.stringify(prePopulatedManifest),
+      statsJson: JSON.stringify({ "upstream-demo": 999 }),
+      etag: null,
+      lastModified: null,
+      lastSuccessfulRefreshAt: null,
+      lastAttemptedRefreshAt: null,
+      lastError: null,
+    });
+
+    const catalog = createPluginCatalogService({
+      db,
+      appVersion: "0.52.0",
+      marketplaceUrl: "",
+      dataDir,
+      plugins: {
+        installOfficialPlugin: async () => {
+          throw new Error("unexpected official plugin install");
+        },
+        installCatalogPlugin: async () => {
+          throw new Error("unexpected catalog plugin install");
+        },
+        resolveCatalogNpmSource: async () => ({
+          outcome: "unavailable",
+          detail: "disabled in decloud test",
+        }),
+      },
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      catalog.startPeriodicRefresh();
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1_000);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const refreshResults = await catalog.refreshMarketplaces();
+      expect(refreshResults.map((result) => result.name)).toEqual([
+        "bb-official",
+      ]);
+      await expect(
+        catalog.refreshMarketplaces({ name: CURATED_PLUGIN_MARKETPLACE_NAME }),
+      ).rejects.toThrow(
+        `marketplace "${CURATED_PLUGIN_MARKETPLACE_NAME}" is disabled`,
+      );
+
+      expect(
+        catalog
+          .listMarketplaces()
+          .some((row) => row.name === CURATED_PLUGIN_MARKETPLACE_NAME),
+      ).toBe(false);
+
+      const searchResults = await catalog.search("");
+      expect(
+        searchResults.some((entry) => entry.entryId === "upstream-demo"),
+      ).toBe(false);
+      expect(
+        searchResults.some(
+          (entry) => entry.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME,
+        ),
+      ).toBe(false);
+      expect(
+        searchResults
+          .flatMap((entry) => entry.screenshots)
+          .filter((url) => /getbb\.app/iu.test(url)),
+      ).toEqual([]);
+      expect(
+        searchResults
+          .map((entry) => entry.iconUrl ?? "")
+          .filter((url) => /getbb\.app/iu.test(url)),
+      ).toEqual([]);
+
+      expect(
+        await catalog.icon(CURATED_PLUGIN_MARKETPLACE_NAME, "upstream-demo"),
+      ).toBeUndefined();
+      expect(
+        await catalog.screenshot(
+          CURATED_PLUGIN_MARKETPLACE_NAME,
+          "upstream-demo",
+          0,
+        ),
+      ).toBeUndefined();
+
+      expect(
+        getPluginMarketplace(db, CURATED_PLUGIN_MARKETPLACE_NAME),
+      ).toBeDefined();
+      expect(tripwire.blockedAttempts).toEqual([]);
+    } finally {
+      catalog.stopPeriodicRefresh();
+      vi.useRealTimers();
+      db.$client.close();
+    }
   });
 });

@@ -16,6 +16,9 @@ const DESKTOP_AUTO_UPDATE_PATH = "apps/desktop/src/desktop-auto-update.ts";
 const APP_VERSION_PATH = "apps/server/src/services/system/app-version.ts";
 const MOBILE_RELEASES_PATH =
   "apps/server/src/services/install/mobile-app-releases.ts";
+const PLUGIN_CATALOG_SERVICE_PATH =
+  "apps/server/src/services/plugin-catalog/plugin-catalog-service.ts";
+const PUSH_SENDER_PATH = "plugins/push-notifications/sender.ts";
 
 const ACTIVE_SCAN_ROOTS = [
   "apps/server/",
@@ -33,7 +36,7 @@ const EXCLUDED_PATH_RE =
   /\.(?:test|spec|stories)\.[cm]?[jt]sx?$|\.(?:md|mdx|ndjson|snap)$|(?:^|\/)(?:node_modules|dist|build|generated|bundled-types|test|tests|__tests__|__fixtures__|fixtures|__snapshots__|\.ladle|e2e|scripts)\//iu;
 
 const CLOUD_URL_RE =
-  /getbb\.app|vibecodethis\.site|us\.i\.posthog\.com|exp\.host|registry\.npmjs\.org\/bb-app|github\.com\/get-bb\/bb\/releases/giu;
+  /(?:https?:\/\/)?(?:[a-z0-9*.-]*\.)?(?:getbb\.app|vibecodethis\.site|posthog\.com|exp\.host|registry\.npmjs\.org\/bb-app|github\.com\/get-bb\/bb\/releases|api\.github\.com\/repos\/get-bb\/bb\/releases)(?:\/[^\s"'`<>)}\],$]*)?/giu;
 
 const DISABLED_CLOUD_PLUGINS = ["bb-account", "bb-ai", "connect"];
 
@@ -63,6 +66,10 @@ function normalizePath(filePath) {
   return filePath.split("\\").join("/");
 }
 
+function normalizeMatchedEndpoint(raw) {
+  return raw.replace(/[.,;:!?]+$/u, "");
+}
+
 function runGit(root, args) {
   return execFileSync("git", args, {
     cwd: root,
@@ -73,10 +80,14 @@ function runGit(root, args) {
 
 function tryGitRef(root, ref) {
   try {
-    execFileSync("git", ["rev-parse", "--verify", "--quiet", ref], {
-      cwd: root,
-      stdio: ["ignore", "ignore", "ignore"],
-    });
+    execFileSync(
+      "git",
+      ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+      {
+        cwd: root,
+        stdio: ["ignore", "ignore", "ignore"],
+      },
+    );
     return true;
   } catch {
     return false;
@@ -94,10 +105,12 @@ export function loadAllowlist(root) {
     throw new Error(`Invalid allowlist schema in ${ALLOWLIST_PATH}`);
   }
   const byFile = new Map();
+  const seenKeys = new Set();
   for (const entry of parsed.entries) {
     if (
       typeof entry.file !== "string" ||
       typeof entry.pattern !== "string" ||
+      entry.pattern.trim().length === 0 ||
       typeof entry.count !== "number" ||
       !Number.isInteger(entry.count) ||
       entry.count <= 0 ||
@@ -110,16 +123,24 @@ export function loadAllowlist(root) {
       );
     }
     const key = normalizePath(entry.file);
-    if (byFile.has(key)) {
+    const dedupeKey = `${key}\0${entry.pattern}`;
+    if (seenKeys.has(dedupeKey)) {
       throw new Error(
-        `Duplicate allowlist entry for ${key} in ${ALLOWLIST_PATH}`,
+        `Duplicate allowlist entry for ${key} (${entry.pattern}) in ${ALLOWLIST_PATH}`,
       );
     }
-    byFile.set(key, {
+    seenKeys.add(dedupeKey);
+    const compiled = {
       ...entry,
       file: key,
-      regex: new RegExp(entry.pattern, "i"),
-    });
+      regex: new RegExp(`^(?:${entry.pattern})$`, "iu"),
+    };
+    const list = byFile.get(key);
+    if (list) {
+      list.push(compiled);
+    } else {
+      byFile.set(key, [compiled]);
+    }
   }
   const patchSurfaceAllowlist = new Set(
     parsed.patchSurfaceAllowlist.map((file) => normalizePath(file)),
@@ -199,18 +220,33 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     path.join(root, DESKTOP_UPDATE_PROVIDER_PATH),
     "utf8",
   );
-  if (!/BB_ALLOW_UPSTREAM_AUTO_UPDATE/u.test(providerSource)) {
+  if (
+    !/export\s+const\s+BB_ALLOW_UPSTREAM_AUTO_UPDATE_ENV\s*=\s*"BB_ALLOW_UPSTREAM_AUTO_UPDATE"\s*;/u.test(
+      providerSource,
+    ) ||
+    !/return\s+env\[BB_ALLOW_UPSTREAM_AUTO_UPDATE_ENV\]\s*===\s*"1"\s*;/u.test(
+      providerSource,
+    ) ||
+    !/if\s*\(\s*!isUpstreamDesktopAutoUpdateAllowed\(\s*args\.env\s*\)\s*\)\s*\{\s*return\s*\{\s*autoUpdate:\s*false\s*,\s*versionCheck:\s*false\s*\}\s*;/u.test(
+      providerSource,
+    )
+  ) {
     errors.push(
-      `${DESKTOP_UPDATE_PROVIDER_PATH} [decloud-default] Expected BB_ALLOW_UPSTREAM_AUTO_UPDATE opt-in guard.`,
+      `${DESKTOP_UPDATE_PROVIDER_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_AUTO_UPDATE guard in resolveDesktopUpdateSupport.`,
     );
   }
+
   const autoUpdateSource = readFileSync(
     path.join(root, DESKTOP_AUTO_UPDATE_PATH),
     "utf8",
   );
-  if (!/isUpstreamDesktopAutoUpdateAllowed/u.test(autoUpdateSource)) {
+  if (
+    !/if\s*\(\s*!isUpstreamDesktopAutoUpdateAllowed\(\s*args\.env\s*\)\s*\)\s*\{\s*return\s+false\s*;/u.test(
+      autoUpdateSource,
+    )
+  ) {
     errors.push(
-      `${DESKTOP_AUTO_UPDATE_PATH} [decloud-default] Expected isUpstreamDesktopAutoUpdateAllowed opt-in guard.`,
+      `${DESKTOP_AUTO_UPDATE_PATH} [decloud-guard] Expected active fail-closed isUpstreamDesktopAutoUpdateAllowed guard in shouldEnableDesktopAutoUpdate.`,
     );
   }
 
@@ -218,9 +254,16 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     path.join(root, APP_VERSION_PATH),
     "utf8",
   );
-  if (!/BB_ALLOW_UPSTREAM_VERSION_CHECK/u.test(appVersionSource)) {
+  if (
+    !/export\s+const\s+BB_ALLOW_UPSTREAM_VERSION_CHECK_ENV\s*=\s*"BB_ALLOW_UPSTREAM_VERSION_CHECK"\s*;/u.test(
+      appVersionSource,
+    ) ||
+    !/env\[BB_ALLOW_UPSTREAM_VERSION_CHECK_ENV\]\s*!==\s*"1"[\s\S]{0,80}?return\s+baseResponse\s*;/u.test(
+      appVersionSource,
+    )
+  ) {
     errors.push(
-      `${APP_VERSION_PATH} [decloud-default] Expected BB_ALLOW_UPSTREAM_VERSION_CHECK opt-in guard.`,
+      `${APP_VERSION_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_VERSION_CHECK guard returning baseResponse.`,
     );
   }
 
@@ -228,9 +271,56 @@ function checkDefaultInvariants(root, builtinPlugins, errors) {
     path.join(root, MOBILE_RELEASES_PATH),
     "utf8",
   );
-  if (!/BB_ALLOW_UPSTREAM_MOBILE_RELEASES/u.test(mobileReleasesSource)) {
+  if (
+    !/export\s+const\s+BB_ALLOW_UPSTREAM_MOBILE_RELEASES_ENV\s*=\s*"BB_ALLOW_UPSTREAM_MOBILE_RELEASES"\s*;/u.test(
+      mobileReleasesSource,
+    ) ||
+    !/if\s*\(\s*env\[BB_ALLOW_UPSTREAM_MOBILE_RELEASES_ENV\]\s*!==\s*"1"\s*\)\s*\{\s*return\s+Promise\.resolve\(\{\s*android:\s*null\s*\}\)\s*;/u.test(
+      mobileReleasesSource,
+    )
+  ) {
     errors.push(
-      `${MOBILE_RELEASES_PATH} [decloud-default] Expected BB_ALLOW_UPSTREAM_MOBILE_RELEASES opt-in guard.`,
+      `${MOBILE_RELEASES_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_UPSTREAM_MOBILE_RELEASES guard returning { android: null }.`,
+    );
+  }
+
+  const catalogServiceSource = readFileSync(
+    path.join(root, PLUGIN_CATALOG_SERVICE_PATH),
+    "utf8",
+  );
+  if (
+    !/function\s+isCuratedDisabled\b[\s\S]{0,160}?curatedManifestUrls\s*===\s*null\s*&&\s*row\.name\s*===\s*CURATED_PLUGIN_MARKETPLACE_NAME/u.test(
+      catalogServiceSource,
+    ) ||
+    !/orderedMarketplaces\(\)[\s\S]{0,120}?\.filter\(\s*\(row\)\s*=>\s*!isCuratedDisabled\(row\)\s*\)/u.test(
+      catalogServiceSource,
+    )
+  ) {
+    errors.push(
+      `${PLUGIN_CATALOG_SERVICE_PATH} [decloud-guard] Expected active isCuratedDisabled exclusion in orderedMarketplaces when marketplaceUrl is empty.`,
+    );
+  }
+
+  const pushSenderSource = readFileSync(
+    path.join(root, PUSH_SENDER_PATH),
+    "utf8",
+  );
+  if (
+    !/export\s+const\s+BB_ALLOW_EXPO_PUSH_ENV\s*=\s*"BB_ALLOW_EXPO_PUSH"\s*;/u.test(
+      pushSenderSource,
+    ) ||
+    !/return\s+env\[BB_ALLOW_EXPO_PUSH_ENV\]\s*===\s*"1"\s*;/u.test(
+      pushSenderSource,
+    ) ||
+    !/function\s+sendBatch\b[\s\S]{0,140}?if\s*\(\s*!isExpoPushAllowed\(env\)\s*\)/u.test(
+      pushSenderSource,
+    ) ||
+    !/function\s+sweepExpoReceipts\b[\s\S]{0,120}?if\s*\(\s*!running\s*\|\|\s*!isExpoPushAllowed\(env\)\s*\)\s*return\s*;/u.test(
+      pushSenderSource,
+    )
+  ) {
+    errors.push(
+      `${PUSH_SENDER_PATH} [decloud-guard] Expected active fail-closed BB_ALLOW_EXPO_PUSH guards in sendBatch and sweepExpoReceipts.`,
     );
   }
 
@@ -317,7 +407,7 @@ function scanCloudUrls(root, defaultEnabledPlugins, allowlistByFile, errors) {
     const hits = [];
     for (let i = 0; i < lines.length; i += 1) {
       for (const match of lines[i].matchAll(CLOUD_URL_RE)) {
-        hits.push({ line: i + 1, text: match[0] });
+        hits.push({ line: i + 1, text: normalizeMatchedEndpoint(match[0]) });
       }
     }
     if (hits.length > 0) {
@@ -328,8 +418,8 @@ function scanCloudUrls(root, defaultEnabledPlugins, allowlistByFile, errors) {
   for (const [file, hits] of [...matchesByFile.entries()].sort(([a], [b]) =>
     a.localeCompare(b),
   )) {
-    const allowed = allowlistByFile.get(file);
-    if (!allowed) {
+    const allowedEntries = allowlistByFile.get(file);
+    if (!allowedEntries || allowedEntries.length === 0) {
       for (const hit of hits) {
         errors.push(
           `${file}:${hit.line} [decloud-url] Unallowlisted cloud/proprietary endpoint literal ${JSON.stringify(hit.text)}.`,
@@ -337,38 +427,80 @@ function scanCloudUrls(root, defaultEnabledPlugins, allowlistByFile, errors) {
       }
       continue;
     }
+    const countsByEntry = new Map(allowedEntries.map((entry) => [entry, 0]));
     for (const hit of hits) {
-      if (!allowed.regex.test(hit.text)) {
+      const matchedEntries = allowedEntries.filter((entry) =>
+        entry.regex.test(hit.text),
+      );
+      if (matchedEntries.length === 0) {
         errors.push(
-          `${file}:${hit.line} [decloud-url] Endpoint literal ${JSON.stringify(hit.text)} does not match allowlist pattern /${allowed.pattern}/i.`,
+          `${file}:${hit.line} [decloud-url] Endpoint literal ${JSON.stringify(hit.text)} does not match any anchored allowlist pattern for ${file}.`,
+        );
+        continue;
+      }
+      if (matchedEntries.length > 1) {
+        errors.push(
+          `${file}:${hit.line} [decloud-url] Endpoint literal ${JSON.stringify(hit.text)} matched multiple allowlist patterns in ${ALLOWLIST_PATH}; make patterns disjoint.`,
+        );
+        continue;
+      }
+      const matched = matchedEntries[0];
+      countsByEntry.set(matched, (countsByEntry.get(matched) ?? 0) + 1);
+    }
+    for (const [entry, actualCount] of countsByEntry.entries()) {
+      if (actualCount !== entry.count) {
+        errors.push(
+          `${file} [decloud-url] Count mismatch for pattern /${entry.pattern}/i: found ${actualCount} hit(s), allowlist requires exactly ${entry.count}.`,
         );
       }
     }
-    if (hits.length !== allowed.count) {
-      errors.push(
-        `${file} [decloud-url] Count mismatch: found ${hits.length} hit(s), allowlist requires exactly ${allowed.count}.`,
-      );
-    }
   }
 
-  for (const [file, allowed] of [...allowlistByFile.entries()].sort(
+  for (const [file, allowedEntries] of [...allowlistByFile.entries()].sort(
     ([a], [b]) => a.localeCompare(b),
   )) {
     if (!matchesByFile.has(file)) {
-      errors.push(
-        `${file} [decloud-url] Stale allowlist entry: expected ${allowed.count} hit(s), found 0. Remove it from ${ALLOWLIST_PATH}.`,
-      );
+      for (const allowed of allowedEntries) {
+        errors.push(
+          `${file} [decloud-url] Stale allowlist entry (/${allowed.pattern}/i): expected ${allowed.count} hit(s), found 0. Remove it from ${ALLOWLIST_PATH}.`,
+        );
+      }
     }
   }
 }
 
-function resolveDefaultBaseRef(root) {
+function resolveBaseRef(root, explicitBaseRef) {
+  if (explicitBaseRef !== undefined) {
+    if (!tryGitRef(root, explicitBaseRef)) {
+      throw new Error(
+        `[patch-surface] Specified --base ref ${JSON.stringify(explicitBaseRef)} does not resolve to a commit.`,
+      );
+    }
+    return explicitBaseRef;
+  }
   for (const candidate of ["upstream/main", "origin/main", "main"]) {
     if (tryGitRef(root, candidate)) {
       return candidate;
     }
   }
-  return "HEAD";
+  throw new Error(
+    "[patch-surface] Could not resolve a base ref (tried upstream/main, origin/main, main). Pass --base <ref>.",
+  );
+}
+
+function resolveMergeBase(root, baseRef) {
+  try {
+    const mergeBase = runGit(root, ["merge-base", baseRef, "HEAD"]).trim();
+    if (!mergeBase) {
+      throw new Error("empty merge-base");
+    }
+    return mergeBase;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `[patch-surface] Failed to compute git merge-base between ${baseRef} and HEAD: ${message}`,
+    );
+  }
 }
 
 function isForkOwned(rel) {
@@ -379,20 +511,24 @@ function isForkOwned(rel) {
 }
 
 function collectChangedFiles(root, baseRef) {
+  const mergeBase = resolveMergeBase(root, baseRef);
   const changed = new Set();
   const committed = runGit(root, [
     "diff",
+    "--no-renames",
     "--name-only",
     "-z",
-    `${baseRef}...HEAD`,
+    mergeBase,
+    "HEAD",
   ]);
   for (const entry of committed.split("\0")) {
     if (entry) changed.add(normalizePath(entry));
   }
   const workingTree = runGit(root, [
     "status",
-    "--porcelain",
+    "--porcelain=v1",
     "-z",
+    "--no-renames",
     "--untracked-files=all",
   ]);
   const tokens = workingTree.split("\0");
@@ -410,8 +546,21 @@ function collectChangedFiles(root, baseRef) {
   return [...changed].sort();
 }
 
-function checkPatchSurface(root, baseRef, patchSurfaceAllowlist, errors) {
-  const changedFiles = collectChangedFiles(root, baseRef);
+function checkPatchSurface(
+  root,
+  explicitBaseRef,
+  patchSurfaceAllowlist,
+  errors,
+) {
+  let baseRef;
+  let changedFiles;
+  try {
+    baseRef = resolveBaseRef(root, explicitBaseRef);
+    changedFiles = collectChangedFiles(root, baseRef);
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error));
+    return { baseRef: explicitBaseRef ?? "(unresolved)", changedCount: 0 };
+  }
   for (const rel of changedFiles) {
     if (UNTOUCHED_CLOUD_APPS.some((prefix) => rel.startsWith(prefix))) {
       errors.push(
@@ -426,7 +575,7 @@ function checkPatchSurface(root, baseRef, patchSurfaceAllowlist, errors) {
       );
     }
   }
-  return changedFiles.length;
+  return { baseRef, changedCount: changedFiles.length };
 }
 
 export function main(argv = process.argv.slice(2), root = undefined) {
@@ -436,10 +585,16 @@ export function main(argv = process.argv.slice(2), root = undefined) {
     fileURLToPath(new URL("..", import.meta.url));
   const shouldCheckPatchSurface = argv.includes("--check-patch-surface");
   const baseIndex = argv.indexOf("--base");
-  const baseRef =
-    baseIndex >= 0 && argv[baseIndex + 1]
-      ? argv[baseIndex + 1]
-      : resolveDefaultBaseRef(resolvedRoot);
+  let explicitBaseRef;
+  if (baseIndex >= 0) {
+    const value = argv[baseIndex + 1];
+    if (!value || value.startsWith("-")) {
+      console.error("Decloud check FAILED (1 issue(s)):");
+      console.error("  - [patch-surface] --base requires a git ref argument.");
+      return 1;
+    }
+    explicitBaseRef = value;
+  }
 
   const errors = [];
   const { byFile, patchSurfaceAllowlist } = loadAllowlist(resolvedRoot);
@@ -453,11 +608,11 @@ export function main(argv = process.argv.slice(2), root = undefined) {
   checkDefaultInvariants(resolvedRoot, builtinPlugins, errors);
   scanCloudUrls(resolvedRoot, defaultEnabledPlugins, byFile, errors);
 
-  let changedCount = 0;
+  let patchResult = null;
   if (shouldCheckPatchSurface) {
-    changedCount = checkPatchSurface(
+    patchResult = checkPatchSurface(
       resolvedRoot,
-      baseRef,
+      explicitBaseRef,
       patchSurfaceAllowlist,
       errors,
     );
@@ -472,12 +627,14 @@ export function main(argv = process.argv.slice(2), root = undefined) {
   }
 
   const totalAllowed = [...byFile.values()].reduce(
-    (sum, entry) => sum + entry.count,
+    (sum, entries) =>
+      sum + entries.reduce((entrySum, entry) => entrySum + entry.count, 0),
     0,
   );
-  const patchNote = shouldCheckPatchSurface
-    ? `, patch surface verified (${changedCount} changed file(s) vs ${baseRef})`
-    : "";
+  const patchNote =
+    patchResult !== null
+      ? `, patch surface verified (${patchResult.changedCount} changed file(s) vs ${patchResult.baseRef})`
+      : "";
   console.log(
     `Decloud check OK — defaults verified, 0 unallowlisted cloud URLs (${totalAllowed} exact allowlisted reference(s) across ${byFile.size} file(s))${patchNote}.`,
   );
