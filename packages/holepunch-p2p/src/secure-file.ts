@@ -25,6 +25,7 @@ const UNREADABLE_ERROR_CODES = new Set([
 ]);
 
 const PERMISSION_DENIED_CODES = new Set(["EPERM", "EACCES", "EROFS"]);
+const HARDLINK_UNSUPPORTED_CODES = new Set(["EXDEV", "ENOTSUP", "EOPNOTSUPP"]);
 
 export function getErrnoCode(error: unknown): string | undefined {
   if (error instanceof Error && "code" in error) {
@@ -92,6 +93,12 @@ function writeAndSyncTempFile(targetPath: string, contents: string): string {
     writeFileSync(fd, contents, { encoding: "utf8" });
     if (process.platform !== "win32") {
       chmodSync(tmpFile, 0o600);
+      const verifiedMode = statSync(tmpFile).mode & 0o777;
+      if (verifiedMode !== 0o600) {
+        throw new Error(
+          `Failed to enforce 0600 permissions on ${tmpFile} (mode 0${verifiedMode.toString(8)})`,
+        );
+      }
     }
     fsyncSync(fd);
   } catch (error) {
@@ -113,9 +120,6 @@ export function writeSecureJsonFile(targetPath: string, value: unknown): void {
   const tmpFile = writeAndSyncTempFile(targetPath, contents);
   try {
     renameSync(tmpFile, targetPath);
-    if (process.platform !== "win32") {
-      hardenExistingSecureFile(targetPath);
-    }
   } catch (error) {
     rmSync(tmpFile, { force: true });
     throw error;
@@ -128,33 +132,31 @@ export function createExclusiveSecureJsonFile(
 ): boolean {
   ensureSecureParentDir(targetPath);
   const contents = `${JSON.stringify(value, null, 2)}\n`;
-
-  if (process.platform === "win32") {
-    try {
-      const fd = openSync(targetPath, "wx", 0o600);
-      try {
-        writeFileSync(fd, contents, { encoding: "utf8" });
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      return true;
-    } catch (error) {
-      if (getErrnoCode(error) === "EEXIST") {
-        return false;
-      }
-      throw error;
-    }
-  }
-
   const tmpFile = writeAndSyncTempFile(targetPath, contents);
   try {
     linkSync(tmpFile, targetPath);
-    hardenExistingSecureFile(targetPath);
     return true;
   } catch (error) {
-    if (getErrnoCode(error) === "EEXIST") {
+    const code = getErrnoCode(error);
+    if (code === "EEXIST") {
       return false;
+    }
+    if (code !== undefined && HARDLINK_UNSUPPORTED_CODES.has(code)) {
+      try {
+        const fd = openSync(targetPath, "wx", 0o600);
+        try {
+          writeFileSync(fd, contents, { encoding: "utf8" });
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        return true;
+      } catch (fallbackError) {
+        if (getErrnoCode(fallbackError) === "EEXIST") {
+          return false;
+        }
+        throw fallbackError;
+      }
     }
     throw error;
   } finally {

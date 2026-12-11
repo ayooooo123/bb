@@ -291,6 +291,7 @@ describe("holepunch-p2p plugin RPC, target guards & lifecycle", () => {
     await expect.poll(() => created?.startCount === 1).toBe(true);
 
     const disposePromise = host.harness.dispose();
+    await expect.poll(() => created?.stopCount).toBeGreaterThanOrEqual(1);
     releaseStart();
     service.controller.abort();
     await Promise.all([disposePromise, service.done]);

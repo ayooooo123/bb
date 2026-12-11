@@ -22,6 +22,7 @@ export const PROTOCOL_VERSION = 1;
 export const LOOPBACK_IPV4_HOST = "127.0.0.1" as const;
 
 export const MAX_CTRL_JSON_BYTES = 8 * 1024;
+export const MAX_CTRL_BUFFERED_BYTES = 64 * 1024;
 export const MAX_PING_BYTES = 16;
 export const MAX_RELAY_HINTS = 16;
 export const MAX_TCP_FRAME_BYTES = 256 * 1024;

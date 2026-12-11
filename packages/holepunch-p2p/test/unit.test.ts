@@ -171,6 +171,45 @@ describe("pairing URI codec & Ed25519 point validation", () => {
       ),
     ).toThrow(/Invalid Ed25519/u);
 
+    const torsionHexes = [
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0000000000000000000000000000000000000000000000000000000000000080",
+      "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+      "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+      "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+      "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    ];
+    for (const torsionHex of torsionHexes) {
+      const torsionBytes = Uint8Array.from(Buffer.from(torsionHex, "hex"));
+      expect(isValidEd25519PublicKey(torsionBytes)).toBe(false);
+    }
+
+    const p = (1n << 255n) - 19n;
+    const validPub = validKeypair.publicKey;
+    let validY = 0n;
+    for (let i = 31; i >= 0; i -= 1) {
+      const byte = i === 31 ? validPub[i]! & 0x7f : validPub[i]!;
+      validY = (validY << 8n) | BigInt(byte);
+    }
+    const mixedY = (p - validY) % p;
+    const mixedOrderBytes = new Uint8Array(32);
+    let tmp = mixedY;
+    for (let i = 0; i < 32; i += 1) {
+      mixedOrderBytes[i] = Number(tmp & 0xffn);
+      tmp >>= 8n;
+    }
+    if ((validPub[31]! & 0x80) === 0) {
+      mixedOrderBytes[31] = mixedOrderBytes[31]! | 0x80;
+    }
+    expect(isValidEd25519PublicKey(mixedOrderBytes)).toBe(false);
+    expect(() =>
+      decodePairingUri(
+        `bb-p2p://${Buffer.from(mixedOrderBytes).toString("base64url")}?p=${secret}`,
+      ),
+    ).toThrow(/Invalid Ed25519/u);
+
     const nonCanonicalY = new Uint8Array(32).fill(0xff);
     nonCanonicalY[31] = 0x7f;
     expect(isValidEd25519PublicKey(nonCanonicalY)).toBe(false);

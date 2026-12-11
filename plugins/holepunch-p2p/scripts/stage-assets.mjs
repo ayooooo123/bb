@@ -18,14 +18,15 @@ const transportPkgPath = await realpath(
 );
 const transportRequire = createRequire(transportPkgPath);
 
-const ALLOWED_PREBUILD_TARGETS = new Set(
-  process.platform === "linux"
-    ? [
-        `${process.platform}-${process.arch}`,
-        `${process.platform}-${process.arch}-musl`,
-      ]
-    : [`${process.platform}-${process.arch}`],
-);
+const PRUNE_TARGET_ENV = process.env.BB_P2P_PRUNE_PREBUILDS_TARGET?.trim();
+const ALLOWED_PREBUILD_TARGETS =
+  PRUNE_TARGET_ENV && PRUNE_TARGET_ENV.length > 0
+    ? new Set(
+        PRUNE_TARGET_ENV.split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0),
+      )
+    : null;
 
 async function exists(targetPath) {
   try {
@@ -54,6 +55,9 @@ async function findPackageRoot(resolvedEntryPath) {
 }
 
 async function pruneForeignPrebuilds(pkgDestDir) {
+  if (ALLOWED_PREBUILD_TARGETS === null) {
+    return;
+  }
   const prebuildsDir = path.join(pkgDestDir, "prebuilds");
   if (!(await exists(prebuildsDir))) {
     return;

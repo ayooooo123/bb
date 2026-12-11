@@ -80,9 +80,8 @@ describe("holepunch-p2p settings section", () => {
     fireEvent.click(slot.getByRole("button", { name: "Pair Phone" }));
     await slot.findByText(offer.uri);
     await slot.findByAltText("Holepunch P2P pairing QR code");
-    expect(
-      slot.getByText(/P2P-enabled mobile client \(Phase 3\)/u),
-    ).toBeTruthy();
+    expect(slot.getByText(/upcoming Phase 3 mobile P2P client/u)).toBeTruthy();
+    expect(slot.queryByText(/CLI P2P client/u)).toBeNull();
     expect(
       slot.getByText(/Standard bb Connect QR scanners do not accept/u),
     ).toBeTruthy();

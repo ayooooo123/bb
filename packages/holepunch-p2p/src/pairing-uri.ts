@@ -6,11 +6,15 @@ const PAIRING_SECRET_RE = /^[A-Za-z0-9_-]{16,128}$/u;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 const ED25519_P = (1n << 255n) - 19n;
+const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
 const ED25519_D =
   37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+const ED25519_2D = (2n * ED25519_D) % ED25519_P;
 const ED25519_SQRT_M1 =
   19681161376707505956807079304988542015446066515923890162744021073123829784752n;
 const ED25519_P_MINUS_5_DIV_8 = (ED25519_P - 5n) / 8n;
+
+type ExtendedPoint = [bigint, bigint, bigint, bigint];
 
 export interface PairingUriPayload {
   serverPublicKey: Uint8Array;
@@ -45,20 +49,43 @@ function modPow(base: bigint, exp: bigint, modulus: bigint): bigint {
   return result;
 }
 
-function doubleExtendedPoint(
-  x: bigint,
-  y: bigint,
-  z: bigint,
-): [bigint, bigint, bigint] {
-  const a = modP(x * x);
-  const b = modP(y * y);
-  const c = modP(2n * z * z);
-  const d = modP(-a);
-  const e = modP((x + y) * (x + y) - a - b);
-  const g = modP(d + b);
-  const f = modP(g - c);
-  const h = modP(d - b);
-  return [modP(e * f), modP(g * h), modP(f * g)];
+function addExtendedPoints(
+  p1: ExtendedPoint,
+  p2: ExtendedPoint,
+): ExtendedPoint {
+  const [x1, y1, z1, t1] = p1;
+  const [x2, y2, z2, t2] = p2;
+  const a = modP((y1 - x1) * (y2 - x2));
+  const b = modP((y1 + x1) * (y2 + x2));
+  const c = modP(t1 * ED25519_2D * t2);
+  const d = modP(z1 * 2n * z2);
+  const e = modP(b - a);
+  const f = modP(d - c);
+  const g = modP(d + c);
+  const h = modP(b + a);
+  return [modP(e * f), modP(g * h), modP(f * g), modP(e * h)];
+}
+
+function scalarMultiplyExtended(
+  point: ExtendedPoint,
+  scalar: bigint,
+): ExtendedPoint {
+  let result: ExtendedPoint = [0n, 1n, 1n, 0n];
+  let addend: ExtendedPoint = point;
+  let k = scalar;
+  while (k > 0n) {
+    if ((k & 1n) === 1n) {
+      result = addExtendedPoints(result, addend);
+    }
+    addend = addExtendedPoints(addend, addend);
+    k >>= 1n;
+  }
+  return result;
+}
+
+function isIdentityPoint(point: ExtendedPoint): boolean {
+  const [x, y, z] = point;
+  return x === 0n && y === z;
 }
 
 export function isValidEd25519PublicKey(publicKey: Uint8Array): boolean {
@@ -104,13 +131,12 @@ export function isValidEd25519PublicKey(publicKey: Uint8Array): boolean {
     x = modP(ED25519_P - x);
   }
 
-  let px = x;
-  let py = y;
-  let pz = 1n;
-  for (let i = 0; i < 3; i += 1) {
-    [px, py, pz] = doubleExtendedPoint(px, py, pz);
+  const point: ExtendedPoint = [x, y, 1n, modP(x * y)];
+  if (isIdentityPoint(point)) {
+    return false;
   }
-  if (px === 0n) {
+  const orderCheck = scalarMultiplyExtended(point, ED25519_L);
+  if (!isIdentityPoint(orderCheck)) {
     return false;
   }
 

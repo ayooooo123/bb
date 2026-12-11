@@ -28,6 +28,7 @@ import {
   createRelayHintsCodec,
   CTRL_PROTOCOL,
   LOOPBACK_IPV4_HOST,
+  MAX_CTRL_BUFFERED_BYTES,
   MAX_CTRL_JSON_BYTES,
   MAX_PING_BYTES,
   parseAuthRequest,
@@ -45,7 +46,6 @@ const MAX_MISSED_HEARTBEATS = 3;
 const STOP_TIMEOUT_MS = 5_000;
 const DHT_CACHE_LIMIT = 64;
 const AUTH_REJECT_FLUSH_MS = 250;
-const MAX_CTRL_BUFFERED_BYTES = 64 * 1024;
 
 export interface HolepunchP2PServerLogger {
   warn?: (message: string) => void;
@@ -106,6 +106,15 @@ interface ActivePeerSession {
   closed: boolean;
 }
 
+function waitForAbortSignal(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
 export class HolepunchP2PServer {
   private readonly dataDir: string;
   private readonly targetPort: number;
@@ -139,6 +148,9 @@ export class HolepunchP2PServer {
 
   private dht: HyperDHT | null = null;
   private server: HyperDHTServer | null = null;
+  private startingDht: HyperDHT | null = null;
+  private startingServer: HyperDHTServer | null = null;
+  private readonly stopAbort = new AbortController();
   private listening = false;
   private stopped = false;
   private suspended = false;
@@ -406,7 +418,12 @@ export class HolepunchP2PServer {
   }
 
   start(): Promise<void> {
-    if (this.listening || this.stopped) {
+    if (this.stopped) {
+      return Promise.reject(
+        new Error("HolepunchP2PServer has already been stopped"),
+      );
+    }
+    if (this.listening) {
       return Promise.resolve();
     }
     if (this.startPromise !== null) {
@@ -418,12 +435,12 @@ export class HolepunchP2PServer {
         this.bootstrap === undefined
           ? await readCachedDhtNodes(this.dataDir)
           : [];
-      if (this.stopped) {
-        return;
+      if (this.stopped || this.stopAbort.signal.aborted) {
+        throw new Error("HolepunchP2PServer stopped during startup");
       }
       const { default: HyperDHTCtor } = await import("hyperdht");
-      if (this.stopped) {
-        return;
+      if (this.stopped || this.stopAbort.signal.aborted) {
+        throw new Error("HolepunchP2PServer stopped during startup");
       }
       const dhtOptions = {
         ...(this.bootstrap !== undefined ? { bootstrap: this.bootstrap } : {}),
@@ -453,21 +470,37 @@ export class HolepunchP2PServer {
         this.logger?.warn?.(`HyperDHT server error: ${error.message}`);
       });
 
+      this.startingDht = dht;
+      this.startingServer = server;
+
       try {
-        await server.listen({
+        const listenPromise = server.listen({
           publicKey: Buffer.from(this.keypair.publicKey),
           secretKey: Buffer.from(this.keypair.secretKey),
         });
+        listenPromise.catch(() => {});
+        await Promise.race([
+          listenPromise,
+          waitForAbortSignal(this.stopAbort.signal),
+        ]);
       } catch (error) {
+        if (this.startingServer === server) this.startingServer = null;
+        if (this.startingDht === dht) this.startingDht = null;
         await server.close().catch(() => {});
         await dht.destroy().catch(() => {});
+        if (this.stopped) {
+          throw new Error("HolepunchP2PServer stopped during startup");
+        }
         throw error;
       }
 
-      if (this.stopped) {
+      if (this.startingServer === server) this.startingServer = null;
+      if (this.startingDht === dht) this.startingDht = null;
+
+      if (this.stopped || this.stopAbort.signal.aborted) {
         await server.close().catch(() => {});
         await dht.destroy().catch(() => {});
-        return;
+        throw new Error("HolepunchP2PServer stopped during startup");
       }
 
       this.dht = dht;
@@ -498,9 +531,24 @@ export class HolepunchP2PServer {
     }
     this.stopped = true;
     this.listening = false;
+    if (!this.stopAbort.signal.aborted) {
+      this.stopAbort.abort(new Error("HolepunchP2PServer stopped"));
+    }
 
     const pending = (async () => {
       this.stopHeartbeat();
+
+      const inflightServer = this.startingServer;
+      const inflightDht = this.startingDht;
+      this.startingServer = null;
+      this.startingDht = null;
+      if (inflightServer !== null) {
+        void inflightServer.close().catch(() => {});
+      }
+      if (inflightDht !== null) {
+        void inflightDht.destroy().catch(() => {});
+      }
+
       if (this.startPromise !== null) {
         await this.startPromise.catch(() => {});
       }
@@ -524,6 +572,8 @@ export class HolepunchP2PServer {
         (async () => {
           await server?.close().catch(() => {});
           await dht?.destroy().catch(() => {});
+          await inflightServer?.close().catch(() => {});
+          await inflightDht?.destroy().catch(() => {});
         })(),
         new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, STOP_TIMEOUT_MS);

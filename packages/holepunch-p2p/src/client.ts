@@ -7,6 +7,7 @@ import type HyperDHT from "hyperdht";
 import type { HyperDHTStream } from "hyperdht";
 import type Protomux from "protomux";
 import type { ProtomuxChannel } from "protomux";
+import { readP2PStreamBufferedBytes } from "./buffered-bytes.js";
 import type { DhtNodeAddress } from "./dht-cache.js";
 import { loadOrCreateP2PKeypair, type P2PKeypair } from "./keypair.js";
 import {
@@ -21,6 +22,7 @@ import {
   createRelayHintsCodec,
   CTRL_PROTOCOL,
   LOOPBACK_IPV4_HOST,
+  MAX_CTRL_BUFFERED_BYTES,
   MAX_CTRL_JSON_BYTES,
   MAX_PING_BYTES,
   parseAuthResponse,
@@ -113,9 +115,11 @@ export class HolepunchP2PClient {
   private tcpMux: TcpMultiplexer | null = null;
   private localServer: NetServer | null = null;
   private readonly localSockets = new Set<Socket>();
+  private readonly closeAbort = new AbortController();
   private boundPort: number | null = null;
   private authenticatedDeviceId: string | null = null;
   private receivedRelayHints: DhtNodeAddress[] = [];
+  private hasConnected = false;
   private closed = false;
   private connectPromise: Promise<HolepunchP2PConnectResult> | null = null;
   private closePromise: Promise<void> | null = null;
@@ -186,6 +190,16 @@ export class HolepunchP2PClient {
     if (this.connectPromise !== null) {
       return this.connectPromise;
     }
+    if (
+      this.hasConnected ||
+      this.dht !== null ||
+      this.localServer !== null ||
+      this.conn !== null
+    ) {
+      return Promise.reject(
+        new Error("HolepunchP2PClient is already connected"),
+      );
+    }
 
     const pending = this.connectInternal().finally(() => {
       if (this.connectPromise === pending) {
@@ -221,9 +235,12 @@ export class HolepunchP2PClient {
     this.dht = dht;
 
     try {
-      await dht.ready();
+      await this.raceWithTimeout(dht.ready(), "client DHT ready");
       if (typeof dht.fullyBootstrapped === "function") {
-        await dht.fullyBootstrapped();
+        await this.raceWithTimeout(
+          dht.fullyBootstrapped(),
+          "client DHT bootstrap",
+        );
       }
       if (this.closed) {
         throw new Error("Client closed during DHT bootstrap");
@@ -296,6 +313,7 @@ export class HolepunchP2PClient {
         throw new Error("Client closed while starting local proxy");
       }
       this.boundPort = localPort;
+      this.hasConnected = true;
       return {
         deviceId,
         localPort,
@@ -312,6 +330,9 @@ export class HolepunchP2PClient {
       return this.closePromise;
     }
     this.closed = true;
+    if (!this.closeAbort.signal.aborted) {
+      this.closeAbort.abort(new Error("HolepunchP2PClient closed"));
+    }
 
     const pending = (async () => {
       const localServer = this.localServer;
@@ -333,6 +354,14 @@ export class HolepunchP2PClient {
       this.localSockets.clear();
       if (localServer !== null) {
         await new Promise<void>((resolve) => {
+          if (!localServer.listening) {
+            try {
+              localServer.close(() => resolve());
+            } catch {
+              resolve();
+            }
+            return;
+          }
           localServer.close(() => resolve());
         });
       }
@@ -464,12 +493,18 @@ export class HolepunchP2PClient {
         ctrlChannel.addMessage({
           encoding: pingCodec,
           onmessage: (payload) => {
-            if (!this.closed) {
-              try {
-                pongMsg.send(payload);
-              } catch {
-                return;
-              }
+            if (this.closed || this.conn === null) {
+              return;
+            }
+            if (
+              readP2PStreamBufferedBytes(conn, mux) >= MAX_CTRL_BUFFERED_BYTES
+            ) {
+              return;
+            }
+            try {
+              pongMsg.send(payload);
+            } catch {
+              void this.close();
             }
           },
         });
@@ -492,10 +527,11 @@ export class HolepunchP2PClient {
 
   private startLocalProxyServer(tcpMux: TcpMultiplexer): Promise<number> {
     return new Promise<number>((resolve, reject) => {
-      if (this.closed) {
+      if (this.closed || this.closeAbort.signal.aborted) {
         reject(new Error("Client closed before starting local proxy"));
         return;
       }
+      let settled = false;
       const server = net.createServer({ allowHalfOpen: true }, (socket) => {
         if (this.closed) {
           socket.destroy();
@@ -508,15 +544,56 @@ export class HolepunchP2PClient {
         tcpMux.attachOutboundSocket(socket);
       });
       this.localServer = server;
+
+      const cleanupListeners = (): void => {
+        server.off("error", onListenError);
+        server.off("listening", onListening);
+        this.closeAbort.signal.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanupListeners();
+        server.on("error", () => {});
+        if (this.localServer === server) {
+          this.localServer = null;
+        }
+        if (server.listening) {
+          server.close(() => {});
+        } else {
+          server.once("listening", () => {
+            server.close(() => {});
+          });
+          try {
+            server.close(() => {});
+          } catch {
+            void 0;
+          }
+        }
+        reject(new Error("Client closed while local proxy was binding"));
+      };
+
       const onListenError = (error: Error): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanupListeners();
         if (this.localServer === server) {
           this.localServer = null;
         }
         reject(error);
       };
-      server.once("error", onListenError);
-      server.listen(this.requestedLocalPort, this.localHost, () => {
-        server.off("error", onListenError);
+
+      const onListening = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanupListeners();
         server.on("error", () => {});
         if (this.closed) {
           if (this.localServer === server) {
@@ -533,13 +610,41 @@ export class HolepunchP2PClient {
           return;
         }
         resolve(address.port);
-      });
+      };
+
+      this.closeAbort.signal.addEventListener("abort", onAbort, { once: true });
+      server.once("error", onListenError);
+      server.once("listening", onListening);
+      server.listen(this.requestedLocalPort, this.localHost);
     });
   }
 
   private raceWithTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+    if (this.closed || this.closeAbort.signal.aborted) {
+      return Promise.reject(
+        new Error(`Client closed while waiting for ${label}`),
+      );
+    }
     return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        this.closeAbort.signal.removeEventListener("abort", onAbort);
+      };
+      const onAbort = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(new Error(`Client closed while waiting for ${label}`));
+      };
       const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
         reject(
           new Error(
             `Timed out waiting for ${label} (${this.connectTimeoutMs}ms)`,
@@ -547,13 +652,22 @@ export class HolepunchP2PClient {
         );
       }, this.connectTimeoutMs);
       timer.unref?.();
+      this.closeAbort.signal.addEventListener("abort", onAbort, { once: true });
       promise.then(
         (value) => {
-          clearTimeout(timer);
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanup();
           resolve(value);
         },
         (error: unknown) => {
-          clearTimeout(timer);
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanup();
           reject(error instanceof Error ? error : new Error(String(error)));
         },
       );

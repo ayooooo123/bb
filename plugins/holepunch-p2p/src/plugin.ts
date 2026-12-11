@@ -120,6 +120,8 @@ export function createHolepunchP2PPlugin(
 ) {
   return async function plugin(bb: BbPluginApi): Promise<void> {
     let transport: ManagedP2PTransport | null = null;
+    let startingTransport: ManagedP2PTransport | null = null;
+    let startGeneration = 0;
     let state: HolepunchP2PState = "stopped";
     let lastError: string | null = null;
     let startPromise: Promise<ManagedP2PTransport> | null = null;
@@ -194,6 +196,7 @@ export function createHolepunchP2PPlugin(
         return startPromise;
       }
 
+      const generation = ++startGeneration;
       const pending = (async () => {
         state = "starting";
         lastError = null;
@@ -244,13 +247,21 @@ export function createHolepunchP2PPlugin(
               publishStatus();
             },
           });
+          startingTransport = instance;
+          if (disposed || generation !== startGeneration) {
+            await instance.stop().catch(() => {});
+            throw new Error("Holepunch P2P startup cancelled");
+          }
 
           await instance.start();
         } catch (error) {
+          if (startingTransport === instance) {
+            startingTransport = null;
+          }
           if (instance !== null) {
             await instance.stop().catch(() => {});
           }
-          if (!disposed) {
+          if (!disposed && generation === startGeneration) {
             state = "error";
             lastError = errorText(error);
             publishStatus();
@@ -258,10 +269,13 @@ export function createHolepunchP2PPlugin(
           throw error;
         }
 
-        if (disposed) {
+        if (startingTransport === instance) {
+          startingTransport = null;
+        }
+        if (disposed || generation !== startGeneration) {
           await instance.stop().catch(() => {});
           state = "stopped";
-          throw new Error("Holepunch P2P plugin was disposed during startup");
+          throw new Error("Holepunch P2P plugin was stopped during startup");
         }
 
         transport = instance;
@@ -283,6 +297,12 @@ export function createHolepunchP2PPlugin(
       if (stopPromise !== null) {
         return stopPromise;
       }
+      startGeneration += 1;
+      const inflight = startingTransport;
+      startingTransport = null;
+      if (inflight !== null) {
+        void inflight.stop().catch(() => {});
+      }
       const pending = (async () => {
         if (startPromise !== null) {
           await startPromise.catch(() => {});
@@ -294,6 +314,9 @@ export function createHolepunchP2PPlugin(
           await current.stop().catch((error: unknown) => {
             bb.log.warn(`Holepunch P2P stop failed: ${errorText(error)}`);
           });
+        }
+        if (inflight !== null && inflight !== current) {
+          await inflight.stop().catch(() => {});
         }
         publishStatus();
       })().finally(() => {

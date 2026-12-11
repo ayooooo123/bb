@@ -80,6 +80,7 @@ export class TcpMultiplexer {
   private transportPaused = false;
   private inboundTransportPaused = false;
   private drainRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+  private inboundResumeTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly openPromise: Promise<void>;
   private resolveOpen!: () => void;
@@ -286,6 +287,31 @@ export class TcpMultiplexer {
     return total;
   }
 
+  private scheduleInboundResumeRecheck(): void {
+    if (
+      this.closed ||
+      !this.inboundTransportPaused ||
+      this.inboundResumeTimer !== null
+    ) {
+      return;
+    }
+    this.inboundResumeTimer = setTimeout(() => {
+      this.inboundResumeTimer = null;
+      this.maybeResumeInboundTransport();
+      if (this.inboundTransportPaused && !this.closed) {
+        this.scheduleInboundResumeRecheck();
+      }
+    }, DRAIN_RECHECK_INTERVAL_MS);
+    this.inboundResumeTimer.unref?.();
+  }
+
+  private clearInboundResumeRecheck(): void {
+    if (this.inboundResumeTimer !== null) {
+      clearTimeout(this.inboundResumeTimer);
+      this.inboundResumeTimer = null;
+    }
+  }
+
   private maybePauseInboundTransport(): void {
     if (this.closed || this.inboundTransportPaused) {
       return;
@@ -293,6 +319,7 @@ export class TcpMultiplexer {
     if (this.totalInboundWritableBytes() >= this.inboundPauseHighWaterBytes) {
       this.inboundTransportPaused = true;
       this.stream.pause();
+      this.scheduleInboundResumeRecheck();
     }
   }
 
@@ -302,6 +329,7 @@ export class TcpMultiplexer {
     }
     if (this.totalInboundWritableBytes() <= this.inboundPauseLowWaterBytes) {
       this.inboundTransportPaused = false;
+      this.clearInboundResumeRecheck();
       this.stream.resume();
     }
   }
@@ -310,9 +338,25 @@ export class TcpMultiplexer {
     if (this.closed || !this.opened) {
       return false;
     }
+    if (
+      readP2PStreamBufferedBytes(this.stream, this.mux) >
+      this.maxTransportBufferedBytes
+    ) {
+      this.handleChannelClosed();
+      return false;
+    }
     try {
       const result = action();
-      return result !== false;
+      const postBuffered = readP2PStreamBufferedBytes(this.stream, this.mux);
+      if (postBuffered > this.maxTransportBufferedBytes) {
+        this.handleChannelClosed();
+        return false;
+      }
+      if (result === false || postBuffered >= this.highWaterMarkBytes) {
+        this.pauseOutboundTransport();
+        return false;
+      }
+      return true;
     } catch {
       this.handleChannelClosed();
       return false;
@@ -359,6 +403,7 @@ export class TcpMultiplexer {
       }
       entry.localFinished = true;
       this.maybeFinalizeHalfClosed(entry);
+      this.maybeResumeInboundTransport();
     });
 
     socket.on("error", () => {
@@ -398,12 +443,7 @@ export class TcpMultiplexer {
 
   private sendChunkedData(streamId: number, bytes: Uint8Array): void {
     if (bytes.byteLength <= TCP_SEND_CHUNK_BYTES) {
-      const drained = this.safeSend(() =>
-        this.dataMsg.send({ streamId, chunk: bytes }),
-      );
-      if (!drained) {
-        this.pauseOutboundTransport();
-      }
+      this.safeSend(() => this.dataMsg.send({ streamId, chunk: bytes }));
       return;
     }
     for (
@@ -413,14 +453,9 @@ export class TcpMultiplexer {
     ) {
       const end = Math.min(offset + TCP_SEND_CHUNK_BYTES, bytes.byteLength);
       const slice = bytes.subarray(offset, end);
-      const drained = this.safeSend(() =>
-        this.dataMsg.send({ streamId, chunk: slice }),
-      );
+      this.safeSend(() => this.dataMsg.send({ streamId, chunk: slice }));
       if (this.closed) {
         return;
-      }
-      if (!drained) {
-        this.pauseOutboundTransport();
       }
     }
   }
@@ -467,7 +502,7 @@ export class TcpMultiplexer {
     }
     const buffered = readP2PStreamBufferedBytes(this.stream, this.mux);
     if (buffered > this.maxTransportBufferedBytes) {
-      this.close();
+      this.handleChannelClosed();
       return;
     }
     if (buffered >= this.highWaterMarkBytes) {
@@ -542,7 +577,9 @@ export class TcpMultiplexer {
       this.cleanupStream(frame.streamId, true);
       return;
     }
-    const ok = entry.socket.write(frame.chunk);
+    const ok = entry.socket.write(frame.chunk, () => {
+      this.maybeResumeInboundTransport();
+    });
     if (!ok && !entry.localWritePaused) {
       entry.localWritePaused = true;
       this.safeSend(() => this.pauseMsg.send(frame.streamId));
@@ -644,6 +681,7 @@ export class TcpMultiplexer {
     this.closed = true;
     this.opened = false;
     this.clearDrainRecheck();
+    this.clearInboundResumeRecheck();
     this.stream.off("drain", this.handleTransportDrain);
     this.stream.off("close", this.handleTransportClose);
     const rawStream = this.getRawStream();

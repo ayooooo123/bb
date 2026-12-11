@@ -346,8 +346,8 @@ function HolepunchP2PSettingsSection() {
         {offer !== null ? (
           <div className="mt-2 space-y-2 rounded-md border border-border bg-background/60 p-3">
             <p className="text-xs font-medium text-foreground">
-              Holepunch P2P pairing URI — pair with a P2P-enabled mobile client
-              (Phase 3) or CLI P2P client
+              Holepunch P2P pairing URI — pair with the upcoming Phase 3 mobile
+              P2P client.
             </p>
             <p className="text-xs text-muted-foreground">
               Standard bb Connect QR scanners do not accept bb-p2p:// URIs.
