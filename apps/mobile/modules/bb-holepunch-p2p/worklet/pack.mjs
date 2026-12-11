@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -8,6 +9,8 @@ const assetsDir = path.join(moduleRoot, "android/src/main/generated-assets");
 const jniLibsDir = path.join(moduleRoot, "android/src/main/generated-jniLibs");
 const host = "android-arm64";
 const abi = "arm64-v8a";
+const EXPECTED_BARE_KIT_ARM64_SHA256 =
+  "f69c41407b6ccf29201877173f10b80375b37f724991ec02ea2b39f3fc36e84b";
 
 const bareKitLibPath =
   process.env.BB_BARE_KIT_LIB_PATH ||
@@ -15,7 +18,21 @@ const bareKitLibPath =
 
 if (!fs.existsSync(bareKitLibPath)) {
   throw new Error(
-    `libbare-kit.so missing at ${bareKitLibPath}. Set BB_BARE_KIT_LIB_PATH or copy it into vendor/bare-kit/android/${abi}/.`,
+    `libbare-kit.so missing at ${bareKitLibPath}. Set BB_BARE_KIT_LIB_PATH or copy the verified arm64-v8a libbare-kit.so (sha256 ${EXPECTED_BARE_KIT_ARM64_SHA256}) into vendor/bare-kit/android/${abi}/.`,
+  );
+}
+
+const bareKitBytes = fs.readFileSync(bareKitLibPath);
+const bareKitSha256 = crypto
+  .createHash("sha256")
+  .update(bareKitBytes)
+  .digest("hex");
+if (
+  process.env.BB_ALLOW_CUSTOM_BARE_KIT !== "1" &&
+  bareKitSha256 !== EXPECTED_BARE_KIT_ARM64_SHA256
+) {
+  throw new Error(
+    `libbare-kit.so SHA256 mismatch: expected ${EXPECTED_BARE_KIT_ARM64_SHA256}, got ${bareKitSha256}. Set BB_ALLOW_CUSTOM_BARE_KIT=1 only when testing a custom BareKit binary.`,
   );
 }
 
@@ -56,14 +73,14 @@ for await (const resource of link(entry, {
   console.log("linked", path.basename(resource));
 }
 
-// React Native already bundles libc++_shared.so; strip any copy linked by Bare addons
-// so mergeReleaseNativeLibs never collides or ships a mismatched C++ runtime.
 const duplicateCppRuntime = path.join(abiLibsDir, "libc++_shared.so");
 if (fs.existsSync(duplicateCppRuntime)) {
   fs.rmSync(duplicateCppRuntime, { force: true });
 }
 
-fs.copyFileSync(bareKitLibPath, path.join(abiLibsDir, "libbare-kit.so"));
+fs.writeFileSync(path.join(abiLibsDir, "libbare-kit.so"), bareKitBytes, {
+  mode: 0o755,
+});
 
 if (fs.existsSync(duplicateCppRuntime)) {
   throw new Error(
@@ -73,5 +90,5 @@ if (fs.existsSync(duplicateCppRuntime)) {
 
 const packedLibs = fs.readdirSync(abiLibsDir).sort();
 console.log(
-  `packed ${path.basename(bundle)} (${(fs.statSync(bundle).size / 1048576).toFixed(2)} MB) and ${packedLibs.length} ${abi} libraries: ${packedLibs.join(", ")}`,
+  `packed ${path.basename(bundle)} (${(fs.statSync(bundle).size / 1048576).toFixed(2)} MB) and ${packedLibs.length} ${abi} libraries (libbare-kit.so sha256=${bareKitSha256.slice(0, 12)}...): ${packedLibs.join(", ")}`,
 );

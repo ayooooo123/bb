@@ -7,13 +7,14 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import * as b4a from "b4a";
 import * as c from "compact-encoding";
 import HyperDHT from "hyperdht";
 import Protomux from "protomux";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
-import { HolepunchP2PServer } from "../src/index.js";
+import { HolepunchP2PServer, TCP_MUX_PROTOCOL } from "../src/index.js";
 import { LocalDhtNetwork } from "./harness/local-dht-network.js";
 
 const require = createRequire(import.meta.url);
@@ -33,6 +34,9 @@ interface WorkletCoreModule {
   EVT_TUNNEL_STATUS: number;
   EVT_TUNNEL_ERROR: number;
   EVT_WORKLET_READY: number;
+  LOOPBACK_TOKEN_HEADER: string;
+  LOOPBACK_TOKEN_COOKIE: string;
+  LOOPBACK_TOKEN_QUERY: string;
   encodeIpcFrame(
     b4aLib: typeof b4a,
     op: number,
@@ -43,9 +47,34 @@ interface WorkletCoreModule {
     b4aLib: typeof b4a,
     onFrame: (op: number, tunnelId: number, payload: Uint8Array) => void,
   ): (chunk: Uint8Array) => void;
+  createWirePrimitives(
+    b4aLib: typeof b4a,
+    cLib: typeof c,
+    protomuxCtor: typeof Protomux,
+  ): {
+    safeUintCodec: unknown;
+    createIsolatedProtomux(stream: PassThrough): Protomux;
+  };
+  createTcpMultiplexer(
+    wire: unknown,
+    b4aLib: typeof b4a,
+    options: {
+      mux: Protomux;
+      stream: PassThrough;
+      onClose?: () => void;
+    },
+  ): {
+    open(): void;
+    whenOpen(): Promise<void>;
+    attachOutboundSocket(
+      socket: PassThrough,
+      initialBytes?: Uint8Array,
+    ): number | null;
+    close(): void;
+  };
   createWorkletEngine(options: {
     ipc: PassThrough;
-    storageDir: string;
+    storageDir: string | null;
     bootstrap: readonly string[];
     dhtHost: string;
     deps: {
@@ -70,6 +99,39 @@ interface DecodedWorkletEvent {
   body: Record<string, unknown>;
 }
 
+function loadWorkletCoreWithoutGlobalProcess(): WorkletCoreModule {
+  const source = fs.readFileSync(WORKLET_CORE_PATH, "utf8");
+  const mod = { exports: {} as WorkletCoreModule };
+  const sandbox = {
+    module: mod,
+    exports: mod.exports,
+    Uint8Array,
+    Array,
+    Map,
+    Set,
+    Promise,
+    Error,
+    RangeError,
+    TypeError,
+    SyntaxError,
+    ReferenceError,
+    JSON,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Date,
+    RegExp,
+    decodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    process: undefined,
+  };
+  vm.runInNewContext(source, sandbox, { filename: "worklet-core-bare-sim.js" });
+  return mod.exports;
+}
+
 function createWorkletIpcHarness(
   core: WorkletCoreModule,
   storageDir: string,
@@ -79,6 +141,7 @@ function createWorkletIpcHarness(
   const workletToHost = new PassThrough();
   const events: DecodedWorkletEvent[] = [];
   const waiters: Array<{
+    fromIndex: number;
     predicate: (evt: DecodedWorkletEvent) => boolean;
     resolve: (evt: DecodedWorkletEvent) => void;
     reject: (err: Error) => void;
@@ -91,10 +154,11 @@ function createWorkletIpcHarness(
         ? (JSON.parse(b4a.toString(payload, "utf8")) as Record<string, unknown>)
         : {};
     const evt: DecodedWorkletEvent = { op, tunnelId, body };
+    const idx = events.length;
     events.push(evt);
     for (let i = waiters.length - 1; i >= 0; i -= 1) {
       const waiter = waiters[i]!;
-      if (waiter.predicate(evt)) {
+      if (idx >= waiter.fromIndex && waiter.predicate(evt)) {
         clearTimeout(waiter.timer);
         waiters.splice(i, 1);
         waiter.resolve(evt);
@@ -136,6 +200,9 @@ function createWorkletIpcHarness(
   return {
     engine,
     events,
+    cursor(): number {
+      return events.length;
+    },
     sendCommand(op: number, tunnelId: number, body?: Record<string, unknown>) {
       const payload =
         body === undefined
@@ -145,11 +212,13 @@ function createWorkletIpcHarness(
     },
     waitForEvent(
       predicate: (evt: DecodedWorkletEvent) => boolean,
+      fromIndex = 0,
       timeoutMs = 15_000,
     ): Promise<DecodedWorkletEvent> {
-      const existing = events.find(predicate);
-      if (existing) {
-        return Promise.resolve(existing);
+      for (let i = fromIndex; i < events.length; i += 1) {
+        if (predicate(events[i]!)) {
+          return Promise.resolve(events[i]!);
+        }
       }
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -159,7 +228,7 @@ function createWorkletIpcHarness(
             ),
           );
         }, timeoutMs);
-        waiters.push({ predicate, resolve, reject, timer });
+        waiters.push({ fromIndex, predicate, resolve, reject, timer });
       });
     },
     async destroy() {
@@ -176,12 +245,24 @@ function createWorkletIpcHarness(
 
 async function startBackendServer(): Promise<{
   port: number;
+  requestCount(): number;
+  lastWsUrl(): string | null;
   close(): Promise<void>;
 }> {
+  let requests = 0;
+  let wsUrl: string | null = null;
   const server = http.createServer((req, res) => {
+    requests += 1;
     if (req.url === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, via: "worklet-p2p" }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          via: "worklet-p2p",
+          tokenHeader: req.headers["x-bb-p2p-token"] ?? null,
+          cookieHeader: req.headers.cookie ?? null,
+        }),
+      );
       return;
     }
     if (req.url === "/echo" && req.method === "POST") {
@@ -198,7 +279,8 @@ async function startBackendServer(): Promise<{
     res.end("not found");
   });
   const wss = new WebSocketServer({ server, path: "/ws" });
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws, req) => {
+    wsUrl = req.url ?? null;
     ws.on("message", (data, isBinary) => {
       ws.send(data, { binary: isBinary });
     });
@@ -213,6 +295,8 @@ async function startBackendServer(): Promise<{
   }
   return {
     port: addr.port,
+    requestCount: () => requests,
+    lastWsUrl: () => wsUrl,
     async close() {
       for (const client of wss.clients) {
         client.terminate();
@@ -233,8 +317,40 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     }
   });
 
-  it("pairs over bb/p2p-ctrl/v1, multiplexes HTTP + WS over bb/p2p-tcp/v1, falls back on EADDRINUSE, and reconnects with persisted keypair", async () => {
-    const core = require(WORKLET_CORE_PATH) as WorkletCoreModule;
+  it("fails closed on missing or unreadable keypair storage and persists 0600 identity without global process", () => {
+    const bareCore = loadWorkletCoreWithoutGlobalProcess();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bb-worklet-seed-"));
+    cleanups.push(async () => {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    expect(() =>
+      bareCore.createWorkletEngine({
+        ipc: new PassThrough(),
+        storageDir: null,
+        bootstrap: [],
+        dhtHost: "127.0.0.1",
+        deps: { fs, path, net, crypto, b4a, c, HyperDHT, Protomux },
+      }),
+    ).toThrow(/storageDir is required/u);
+
+    const unreadableDir = path.join(tmpRoot, "unreadable");
+    fs.mkdirSync(path.join(unreadableDir, "bb-p2p-client-keypair.json"), {
+      recursive: true,
+    });
+    expect(() =>
+      bareCore.createWorkletEngine({
+        ipc: new PassThrough(),
+        storageDir: unreadableDir,
+        bootstrap: [],
+        dhtHost: "127.0.0.1",
+        deps: { fs, path, net, crypto, b4a, c, HyperDHT, Protomux },
+      }),
+    ).toThrow(/Refusing to regenerate client P2P keypair/u);
+  });
+
+  it("pairs over bb/p2p-ctrl/v1, enforces loopback admission & cookie stripping, multiplexes HTTP + WS, reconnects after suspend/resume/networkChanged, and survives restart without global process", async () => {
+    const core = loadWorkletCoreWithoutGlobalProcess();
     const tmpRoot = fs.mkdtempSync(
       path.join(os.tmpdir(), "bb-worklet-interop-"),
     );
@@ -277,8 +393,11 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
 
     const keypairFile = path.join(mobileDataDir, "bb-p2p-client-keypair.json");
     expect(fs.existsSync(keypairFile)).toBe(true);
-    const keypairMode = fs.statSync(keypairFile).mode & 0o777;
-    expect(keypairMode).toBe(0o600);
+    expect(fs.statSync(keypairFile).mode & 0o777).toBe(0o600);
+
+    const offer = p2pServer.createPairingOffer({
+      deviceName: "Pixel Test",
+    });
 
     worklet1.sendCommand(core.OP_START_TUNNEL, 1, {
       serverPublicKey: p2pServer.publicKeyB64Url,
@@ -290,6 +409,7 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
       (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_ERROR,
     );
     expect(rejectedEvt.body.status).toBe("error");
+    expect(rejectedEvt.body.code).toBe("invalid_token");
 
     const occupiedServer = net.createServer();
     await new Promise<void>((resolve) => {
@@ -304,9 +424,6 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
       throw new Error("Failed to bind occupied test server");
     }
 
-    const offer = p2pServer.createPairingOffer({
-      deviceName: "Pixel Test",
-    });
     worklet1.sendCommand(core.OP_START_TUNNEL, 2, {
       serverPublicKey: p2pServer.publicKeyB64Url,
       pairingSecret: offer.token.secret,
@@ -317,19 +434,55 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
       (evt) => evt.tunnelId === 2 && evt.op === core.EVT_TUNNEL_READY,
     );
     const boundPort = Number(readyEvt.body.port);
+    const loopbackToken = String(readyEvt.body.loopbackToken ?? "");
     expect(boundPort).toBeGreaterThan(0);
     expect(boundPort).not.toBe(occupiedAddr.port);
+    expect(loopbackToken.length).toBeGreaterThanOrEqual(32);
     expect(readyEvt.body.status).toBe("ready");
     expect(readyEvt.body.clientPublicKey).toBe(worklet1.engine.clientPublicKey);
     expect(typeof readyEvt.body.deviceId).toBe("string");
 
-    const healthRes = await fetch(`http://127.0.0.1:${boundPort}/health`);
+    const unauthRes = await fetch(`http://127.0.0.1:${boundPort}/health`);
+    expect(unauthRes.status).toBe(403);
+    const wrongTokRes = await fetch(`http://127.0.0.1:${boundPort}/health`, {
+      headers: { [core.LOOPBACK_TOKEN_HEADER]: "wrong-token" },
+    });
+    expect(wrongTokRes.status).toBe(403);
+    expect(backend.requestCount()).toBe(0);
+
+    const healthRes = await fetch(`http://127.0.0.1:${boundPort}/health`, {
+      headers: {
+        [core.LOOPBACK_TOKEN_HEADER]: loopbackToken,
+      },
+    });
     expect(healthRes.status).toBe(200);
-    expect(await healthRes.json()).toEqual({ ok: true, via: "worklet-p2p" });
+    expect(await healthRes.json()).toEqual({
+      ok: true,
+      via: "worklet-p2p",
+      tokenHeader: null,
+      cookieHeader: null,
+    });
+
+    const cookieScopedRes = await fetch(
+      `http://127.0.0.1:${boundPort}/health`,
+      {
+        headers: {
+          cookie: `${core.LOOPBACK_TOKEN_COOKIE}=${loopbackToken}; bb_session_${boundPort}=own_peer_cookie; bb_session_55555=foreign_peer_cookie`,
+        },
+      },
+    );
+    expect(cookieScopedRes.status).toBe(200);
+    expect(await cookieScopedRes.json()).toEqual({
+      ok: true,
+      via: "worklet-p2p",
+      tokenHeader: null,
+      cookieHeader: `bb_session_${boundPort}=own_peer_cookie`,
+    });
 
     const binaryPayload = crypto.randomBytes(128 * 1024);
     const echoRes = await fetch(`http://127.0.0.1:${boundPort}/echo`, {
       method: "POST",
+      headers: { [core.LOOPBACK_TOKEN_HEADER]: loopbackToken },
       body: binaryPayload,
     });
     expect(echoRes.status).toBe(200);
@@ -337,7 +490,9 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     expect(echoed.equals(binaryPayload)).toBe(true);
 
     const wsEchoed = await new Promise<string>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${boundPort}/ws`);
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${boundPort}/ws?${core.LOOPBACK_TOKEN_QUERY}=${encodeURIComponent(loopbackToken)}&ticket=ok123`,
+      );
       ws.once("open", () => ws.send("hello-from-android-worklet"));
       ws.once("message", (data) => {
         ws.close();
@@ -346,16 +501,54 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
       ws.once("error", reject);
     });
     expect(wsEchoed).toBe("hello-from-android-worklet");
+    expect(backend.lastWsUrl()).toBe("/ws?ticket=ok123");
 
+    const beforeSuspend = worklet1.cursor();
     worklet1.sendCommand(core.OP_SUSPEND, 0);
+    await worklet1.waitForEvent(
+      (evt) =>
+        evt.tunnelId === 2 &&
+        evt.op === core.EVT_TUNNEL_STATUS &&
+        evt.body.status === "suspended",
+      beforeSuspend,
+    );
+
+    const beforeResume = worklet1.cursor();
     worklet1.sendCommand(core.OP_RESUME, 0);
+    const resumedReady = await worklet1.waitForEvent(
+      (evt) => evt.tunnelId === 2 && evt.op === core.EVT_TUNNEL_READY,
+      beforeResume,
+    );
+    expect(Number(resumedReady.body.port)).toBe(boundPort);
+
+    const afterResumeHealth = await fetch(
+      `http://127.0.0.1:${boundPort}/health`,
+      { headers: { [core.LOOPBACK_TOKEN_HEADER]: loopbackToken } },
+    );
+    expect(afterResumeHealth.status).toBe(200);
+
+    const beforeNetChange = worklet1.cursor();
     worklet1.sendCommand(core.OP_NETWORK_CHANGED, 0);
+    const afterNetChangeReady = await worklet1.waitForEvent(
+      (evt) => evt.tunnelId === 2 && evt.op === core.EVT_TUNNEL_READY,
+      beforeNetChange,
+    );
+    expect(Number(afterNetChangeReady.body.port)).toBe(boundPort);
+
+    const afterNetChangeHealth = await fetch(
+      `http://127.0.0.1:${boundPort}/health`,
+      { headers: { [core.LOOPBACK_TOKEN_HEADER]: loopbackToken } },
+    );
+    expect(afterNetChangeHealth.status).toBe(200);
+
+    const beforeStop = worklet1.cursor();
     worklet1.sendCommand(core.OP_STOP_TUNNEL, 2);
     await worklet1.waitForEvent(
       (evt) =>
         evt.tunnelId === 2 &&
         evt.op === core.EVT_TUNNEL_STATUS &&
         evt.body.status === "closed",
+      beforeStop,
     );
     await worklet1.destroy();
 
@@ -375,12 +568,93 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
       (evt) => evt.tunnelId === 3 && evt.op === core.EVT_TUNNEL_READY,
     );
     const reconnectedPort = Number(reconnectedEvt.body.port);
+    const reconnectedToken = String(reconnectedEvt.body.loopbackToken ?? "");
     expect(reconnectedPort).toBeGreaterThan(0);
 
     const healthRes2 = await fetch(
       `http://127.0.0.1:${reconnectedPort}/health`,
+      { headers: { [core.LOOPBACK_TOKEN_HEADER]: reconnectedToken } },
     );
     expect(healthRes2.status).toBe(200);
-    expect(await healthRes2.json()).toEqual({ ok: true, via: "worklet-p2p" });
+  });
+
+  it("tears down affected local socket and mux channel on remote duplicate OPEN protocol violation", async () => {
+    const core = require(WORKLET_CORE_PATH) as WorkletCoreModule;
+    const wire = core.createWirePrimitives(b4a, c, Protomux);
+
+    let serverTransport!: net.Socket;
+    const accepted = new Promise<void>((resolve) => {
+      const srv = net.createServer((sock) => {
+        serverTransport = sock;
+        sock.on("error", () => {});
+        resolve();
+      });
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address() as net.AddressInfo;
+        clientTransport = net.connect(addr.port, "127.0.0.1");
+        clientTransport.on("error", () => {});
+      });
+      cleanups.push(() => new Promise<void>((res) => srv.close(() => res())));
+    });
+    let clientTransport!: net.Socket;
+    await accepted;
+    cleanups.push(async () => {
+      clientTransport.destroy();
+      serverTransport.destroy();
+    });
+
+    const clientMux = wire.createIsolatedProtomux(
+      clientTransport as unknown as PassThrough,
+    );
+    const serverMux = wire.createIsolatedProtomux(
+      serverTransport as unknown as PassThrough,
+    );
+
+    let resolveMuxClosed!: () => void;
+    const muxClosedPromise = new Promise<void>((resolve) => {
+      resolveMuxClosed = resolve;
+    });
+    let muxClosed = false;
+    const tcpMux = core.createTcpMultiplexer(wire, b4a, {
+      mux: clientMux,
+      stream: clientTransport as unknown as PassThrough,
+      onClose: () => {
+        muxClosed = true;
+        resolveMuxClosed();
+      },
+    });
+
+    let resolveServerOpen!: () => void;
+    const serverOpened = new Promise<void>((resolve) => {
+      resolveServerOpen = resolve;
+    });
+    const serverChannel = serverMux.createChannel({
+      protocol: TCP_MUX_PROTOCOL,
+      unique: true,
+      handshake: wire.safeUintCodec as never,
+      onopen: () => {
+        resolveServerOpen();
+      },
+    });
+    if (!serverChannel) throw new Error("Failed to create server test channel");
+    const serverOpenMsg = serverChannel.addMessage({
+      encoding: wire.safeUintCodec as never,
+    });
+    serverChannel.open(1);
+    tcpMux.open();
+    await Promise.all([tcpMux.whenOpen(), serverOpened]);
+
+    const localSocket = new PassThrough();
+    let localSocketClosed = false;
+    localSocket.on("close", () => {
+      localSocketClosed = true;
+    });
+    const streamId = tcpMux.attachOutboundSocket(localSocket);
+    expect(streamId).toBe(1);
+
+    serverOpenMsg.send(1);
+    await muxClosedPromise;
+    expect(localSocket.destroyed || localSocketClosed).toBe(true);
+    expect(muxClosed).toBe(true);
   });
 });

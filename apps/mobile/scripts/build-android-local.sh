@@ -31,6 +31,22 @@ if [ -z "${ANDROID_HOME:-}" ] && [ -d "$HOME/Library/Android/sdk" ]; then
   export ANDROID_HOME="$HOME/Library/Android/sdk"
 fi
 
+if [ "$architecture" != "arm64-v8a" ]; then
+  echo "bb-holepunch-p2p currently packages BareKit native libraries only for arm64-v8a (requested: $architecture)." >&2
+  exit 1
+fi
+(
+  cd modules/bb-holepunch-p2p/worklet
+  if [ ! -d node_modules ]; then
+    if [ -f package-lock.json ]; then
+      npm ci --no-audit --no-fund
+    else
+      npm install --no-audit --no-fund
+    fi
+  fi
+  node pack.mjs
+)
+
 pnpm exec expo prebuild --platform android --no-install --clean
 (
   cd android

@@ -38,7 +38,11 @@ export function getActiveProfileConnector(): ActiveProfileConnector {
         return {
           localPort: active.localPort,
           localBaseUrl: active.localBaseUrl,
+          loopbackToken: active.loopbackToken,
         };
+      },
+      releaseP2PTunnel: (profile) => {
+        p2pController.stopTunnelForPeer(profile.p2p.serverPublicKey);
       },
       onP2PTunnelUrlChanged: (profileId, serverUrl, localPort) => {
         const store = getProfileStore();

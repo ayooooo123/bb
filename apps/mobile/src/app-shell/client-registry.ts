@@ -1,5 +1,10 @@
 import { createTicketSocketFactory } from "@/lib/device-auth";
 import { getDeviceAuthRegistry, getProfileStore } from "@/lib/native";
+import {
+  appendP2PLoopbackTokenToSocketUrl,
+  withP2PLoopbackFetchHeader,
+} from "@/lib/p2p";
+import { getMobileP2PTunnelController } from "@/lib/p2p/instance";
 import { createServerMovedProfileHandler } from "@/lib/profiles/server-moved";
 import {
   createProfileClientRegistry,
@@ -18,12 +23,28 @@ export function getAppProfileClientRegistry(): ProfileClientRegistry {
       },
     });
     const deviceAuth = getDeviceAuthRegistry();
+    const p2pController = getMobileP2PTunnelController();
+    const p2pAwareFetch = withP2PLoopbackFetchHeader(
+      (input, init) => deviceAuth.fetch(input, init),
+      (url) => p2pController.getLoopbackTokenForUrl(url),
+    );
     instance = createProfileClientRegistry({
       sdk: {
-        fetch: (input, init) => deviceAuth.fetch(input, init),
+        fetch: p2pAwareFetch,
         realtime: {
           socketFactory: createTicketSocketFactory({
-            resolveUrl: (url) => deviceAuth.socketUrlResolver(url),
+            resolveUrl: (url) => {
+              const token = p2pController.getLoopbackTokenForUrl(url);
+              const authResolved = deviceAuth.socketUrlResolver(url);
+              if (authResolved !== null) {
+                return authResolved.then((resolved) =>
+                  appendP2PLoopbackTokenToSocketUrl(resolved, token),
+                );
+              }
+              return token !== null
+                ? Promise.resolve(appendP2PLoopbackTokenToSocketUrl(url, token))
+                : null;
+            },
           }),
         },
       },

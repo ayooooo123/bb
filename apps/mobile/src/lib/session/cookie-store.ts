@@ -17,6 +17,7 @@ export interface CookieStoreLike {
     cookie: SessionCookieSpec,
     useWebKit: boolean,
   ): Promise<unknown>;
+  clearForUrl?(url: string): Promise<unknown>;
 }
 
 function cookieDomainMatches(domain: string, host: string): boolean {
@@ -97,4 +98,31 @@ export async function installDeviceBrowserCookie(
     serverUrl,
     deviceBrowserCookieSpec(session, serverUrl),
   );
+}
+
+export async function clearHostCookies(
+  cookieStore: CookieStoreLike,
+  serverUrl: string,
+): Promise<void> {
+  if (typeof cookieStore.clearForUrl === "function") {
+    await cookieStore.clearForUrl(serverUrl);
+  }
+}
+
+export async function installLoopbackAdmissionCookie(
+  cookieStore: CookieStoreLike,
+  serverUrl: string,
+  cookieName: string,
+  token: string,
+): Promise<void> {
+  const url = new URL(serverUrl);
+  await installCookieSpec(cookieStore, serverUrl, {
+    name: cookieName,
+    value: token,
+    domain: url.hostname,
+    path: "/",
+    secure: url.protocol === "https:",
+    httpOnly: true,
+    expires: cookieExpiry(Date.now() + 24 * 60 * 60_000),
+  });
 }

@@ -6,6 +6,8 @@ import {
   type DeviceAuthRegistry,
   type DeviceCryptoDeps,
 } from "../device-auth";
+import { withP2PLoopbackFetchHeader } from "../p2p";
+import { getMobileP2PTunnelController } from "../p2p/instance";
 import { expoSecureStorage } from "./expo-secure-storage";
 import { getProfileStore } from "./profile-store";
 
@@ -31,10 +33,14 @@ export function getDeviceAccessStore(): DeviceAccessStore {
 
 export function getDeviceAuthRegistry(): DeviceAuthRegistry {
   if (registry === null) {
+    const p2pAwareBaseFetch = withP2PLoopbackFetchHeader(
+      (input, init) => fetch(input, init),
+      (url) => getMobileP2PTunnelController().getLoopbackTokenForUrl(url),
+    );
     const created = createDeviceAuthRegistry({
       store: getDeviceAccessStore(),
       crypto: nativeDeviceCrypto,
-      baseFetch: (input, init) => fetch(input, init),
+      baseFetch: p2pAwareBaseFetch,
     });
     registry = created;
     const profiles = getProfileStore();

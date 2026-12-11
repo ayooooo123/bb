@@ -1,9 +1,12 @@
-export type {
-  BbHolepunchP2pBridge,
-  P2PTunnelEvent,
-  P2PTunnelStatus,
-  StartedP2PTunnel,
-  StartP2PTunnelInput,
+export {
+  P2P_LOOPBACK_TOKEN_COOKIE,
+  P2P_LOOPBACK_TOKEN_HEADER,
+  P2P_LOOPBACK_TOKEN_QUERY,
+  type BbHolepunchP2pBridge,
+  type P2PTunnelEvent,
+  type P2PTunnelStatus,
+  type StartedP2PTunnel,
+  type StartP2PTunnelInput,
 } from "./bridge-types";
 export {
   deterministicP2PLocalPort,
@@ -26,9 +29,11 @@ export {
   type P2PPairingUriPayload,
 } from "./pairing-uri";
 export {
+  appendP2PLoopbackTokenToSocketUrl,
   BACKGROUND_SUSPEND_GRACE_MS,
   createMobileP2PTunnelController,
   MobileP2PTunnelController,
+  withP2PLoopbackFetchHeader,
   type ActiveP2PTunnel,
   type EnsureP2PTunnelOptions,
   type MobileP2PTunnelControllerDeps,

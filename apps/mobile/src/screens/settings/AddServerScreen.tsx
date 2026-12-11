@@ -14,6 +14,7 @@ import {
   decodeP2PPairingUri,
   deterministicP2PLocalPort,
   isP2PPairingUri,
+  withP2PLoopbackFetchHeader,
   type P2PPairingUriPayload,
 } from "@/lib/p2p";
 import { getMobileP2PTunnelController } from "@/lib/p2p/instance";
@@ -75,6 +76,12 @@ export function AddServerScreen() {
   const [pendingP2P, setPendingP2P] = useState<DirectServerP2P | null>(
     repair?.p2p ?? null,
   );
+  const [redeemedP2P, setRedeemedP2P] = useState<{
+    serverPublicKey: string;
+    localPort: number;
+    localBaseUrl: string;
+    loopbackToken: string;
+  } | null>(null);
   const [submit, setSubmit] = useState<SubmitState>(
     repair === null
       ? { phase: "idle" }
@@ -164,6 +171,7 @@ export function AddServerScreen() {
         toast.success(`Added ${profile.label}`);
       }
       setUrl("");
+      setRedeemedP2P(null);
       router.dismissTo("/");
       if (params.next?.startsWith("/")) router.push(rawPathHref(params.next));
     } catch (error) {
@@ -204,10 +212,15 @@ export function AddServerScreen() {
     setScanningP2P(false);
     setSubmit({ phase: "probing" });
     try {
+      const alreadyRedeemed =
+        redeemedP2P !== null &&
+        redeemedP2P.serverPublicKey === payload.serverPublicKeyB64Url;
       const tunnel = await controller.ensureTunnel({
         serverPublicKey: payload.serverPublicKeyB64Url,
-        pairingSecret: payload.pairingSecret,
-        localPort: deterministicP2PLocalPort(payload.serverPublicKeyB64Url),
+        ...(alreadyRedeemed ? {} : { pairingSecret: payload.pairingSecret }),
+        localPort: alreadyRedeemed
+          ? redeemedP2P.localPort
+          : deterministicP2PLocalPort(payload.serverPublicKeyB64Url),
         deviceName: describeThisDevice(),
       });
       const p2pMeta: DirectServerP2P = {
@@ -215,6 +228,16 @@ export function AddServerScreen() {
         localPort: tunnel.localPort,
       };
       setPendingP2P(p2pMeta);
+      setRedeemedP2P({
+        serverPublicKey: payload.serverPublicKeyB64Url,
+        localPort: tunnel.localPort,
+        localBaseUrl: tunnel.localBaseUrl,
+        loopbackToken: tunnel.loopbackToken,
+      });
+      const tunnelFetch = withP2PLoopbackFetchHeader(
+        (input, init) => fetch(input, init),
+        () => tunnel.loopbackToken,
+      );
       if (payload.accessCode !== undefined) {
         setSubmit({ phase: "pairing", serverUrl: tunnel.localBaseUrl });
         await settle(
@@ -223,14 +246,14 @@ export function AddServerScreen() {
             code: payload.accessCode,
             label: `bb mobile on ${describeThisDevice()}`,
             crypto: nativeDeviceCrypto,
-            fetchImpl: pairingFetch,
+            fetchImpl: createMobileFetch(tunnelFetch),
           }),
           p2pMeta,
         );
         return;
       }
       await settle(
-        await checkDirectServer(tunnel.localBaseUrl, fetch),
+        await checkDirectServer(tunnel.localBaseUrl, tunnelFetch),
         p2pMeta,
       );
     } catch (error) {
@@ -253,6 +276,7 @@ export function AddServerScreen() {
       return;
     }
     setPendingP2P(null);
+    setRedeemedP2P(null);
     setSubmit({ phase: "probing" });
     await settle(await checkDirectServer(validation.serverUrl, fetch), null);
   };
@@ -261,6 +285,7 @@ export function AddServerScreen() {
     if (submit.phase !== "needs-code") return;
     let targetServerUrl = submit.serverUrl;
     let activeP2P = pendingP2P;
+    let pairFetchImpl = pairingFetch;
     setSubmit({ phase: "pairing", serverUrl: targetServerUrl });
     if (activeP2P !== null) {
       try {
@@ -277,6 +302,18 @@ export function AddServerScreen() {
           localPort: tunnel.localPort,
         };
         setPendingP2P(activeP2P);
+        setRedeemedP2P({
+          serverPublicKey: activeP2P.serverPublicKey,
+          localPort: tunnel.localPort,
+          localBaseUrl: tunnel.localBaseUrl,
+          loopbackToken: tunnel.loopbackToken,
+        });
+        pairFetchImpl = createMobileFetch(
+          withP2PLoopbackFetchHeader(
+            (input, init) => fetch(input, init),
+            () => tunnel.loopbackToken,
+          ),
+        );
       } catch (error) {
         setSubmit({ phase: "failed", message: describeError(error) });
         return;
@@ -288,7 +325,7 @@ export function AddServerScreen() {
         code,
         label: `bb mobile on ${describeThisDevice()}`,
         crypto: nativeDeviceCrypto,
-        fetchImpl: pairingFetch,
+        fetchImpl: pairFetchImpl,
       }),
       activeP2P,
     );

@@ -18,9 +18,12 @@ import type {
 import { connectProfileClient } from "../sdk/connect-profile-client";
 import { bindSessionToAppState } from "../session/app-state";
 import {
+  clearHostCookies,
   installDeviceBrowserCookie,
+  installLoopbackAdmissionCookie,
   type CookieStoreLike,
 } from "../session/cookie-store";
+import { P2P_LOOPBACK_TOKEN_COOKIE } from "../p2p/bridge-types";
 import type {
   SessionScheduler,
   SessionState,
@@ -42,6 +45,7 @@ export interface ActiveProfileConnector {
 export interface P2PTunnelEndpoint {
   localPort: number;
   localBaseUrl: string;
+  loopbackToken?: string;
 }
 
 export interface CreateActiveProfileConnectorDeps {
@@ -53,6 +57,9 @@ export interface CreateActiveProfileConnectorDeps {
   ensureP2PTunnel?: (
     profile: DirectServerProfile & { p2p: DirectServerP2P },
   ) => Promise<P2PTunnelEndpoint>;
+  releaseP2PTunnel?: (
+    profile: DirectServerProfile & { p2p: DirectServerP2P },
+  ) => void;
   onP2PTunnelUrlChanged?: (
     profileId: string,
     serverUrl: string,
@@ -141,12 +148,24 @@ export function createActiveProfileConnector(
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let inFlight = false;
     let innerTeardown: (() => void) | null = null;
+    let currentServerUrl = profile.serverUrl;
 
     const clearRetry = (): void => {
       if (retryTimer !== null) {
         clearTimeout(retryTimer);
         retryTimer = null;
       }
+    };
+
+    const cleanupP2P = (): void => {
+      disposed = true;
+      renewCurrent = null;
+      clearRetry();
+      appStateSubscription.remove();
+      innerTeardown?.();
+      innerTeardown = null;
+      deps.releaseP2PTunnel?.(profile);
+      void clearHostCookies(deps.cookieStore, currentServerUrl).catch(() => {});
     };
 
     const startTunnel = async (): Promise<boolean> => {
@@ -173,7 +192,31 @@ export function createActiveProfileConnector(
       });
       try {
         const endpoint = await ensureP2PTunnel(profile);
-        if (disposed) return false;
+        if (disposed) {
+          deps.releaseP2PTunnel?.(profile);
+          return false;
+        }
+        currentServerUrl = endpoint.localBaseUrl;
+        await clearHostCookies(deps.cookieStore, endpoint.localBaseUrl);
+        if (disposed) {
+          deps.releaseP2PTunnel?.(profile);
+          return false;
+        }
+        if (
+          typeof endpoint.loopbackToken === "string" &&
+          endpoint.loopbackToken.length > 0
+        ) {
+          await installLoopbackAdmissionCookie(
+            deps.cookieStore,
+            endpoint.localBaseUrl,
+            P2P_LOOPBACK_TOKEN_COOKIE,
+            endpoint.loopbackToken,
+          );
+          if (disposed) {
+            deps.releaseP2PTunnel?.(profile);
+            return false;
+          }
+        }
         const effectiveProfile: DirectServerProfile & { p2p: DirectServerP2P } =
           endpoint.localBaseUrl === profile.serverUrl &&
           profile.p2p.localPort === endpoint.localPort
@@ -201,13 +244,7 @@ export function createActiveProfileConnector(
         appStateSubscription.remove();
         activateDirect(effectiveProfile, effectiveClient);
         innerTeardown = teardown;
-        teardown = () => {
-          disposed = true;
-          clearRetry();
-          appStateSubscription.remove();
-          innerTeardown?.();
-          innerTeardown = null;
-        };
+        teardown = cleanupP2P;
         return true;
       } catch (error) {
         if (disposed) return false;
@@ -241,14 +278,7 @@ export function createActiveProfileConnector(
     );
 
     renewCurrent = () => startTunnel();
-    teardown = () => {
-      disposed = true;
-      renewCurrent = null;
-      clearRetry();
-      appStateSubscription.remove();
-      innerTeardown?.();
-      innerTeardown = null;
-    };
+    teardown = cleanupP2P;
 
     void startTunnel();
   }

@@ -15,6 +15,7 @@ export interface P2PTunnelEvent {
   port?: number;
   clientPublicKey?: string;
   deviceId?: string;
+  loopbackToken?: string;
   reason?: string;
   message?: string;
   code?: string;
@@ -35,6 +36,7 @@ export interface StartedP2PTunnel {
   status: "ready";
   clientPublicKey: string;
   deviceId: string;
+  loopbackToken: string;
 }
 
 export interface NativeBbHolepunchP2pModule {
@@ -131,6 +133,15 @@ export function startTunnel(
     const subscription = native.addListener(
       "onTunnelEvent",
       (event: P2PTunnelEvent) => {
+        if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
+          finishReject(
+            new BbHolepunchP2pTunnelError(
+              event.code ?? "worklet_fatal",
+              event.message ?? "Holepunch P2P worklet terminated.",
+            ),
+          );
+          return;
+        }
         if (event.tunnelId !== tunnelId) return;
         if (
           event.type === "ready" &&
@@ -143,6 +154,7 @@ export function startTunnel(
             status: "ready",
             clientPublicKey: event.clientPublicKey ?? "",
             deviceId: event.deviceId ?? "",
+            loopbackToken: event.loopbackToken ?? "",
           });
           return;
         }

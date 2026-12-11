@@ -9,8 +9,13 @@ import type { SecureStorageLike } from "../profiles/secure-storage";
 import type { AppStateLike, AppStateStatusLike } from "../realtime/app-state";
 import { createFakeSocketFactory } from "../realtime/fake-socket";
 import { createProfileClientRegistry } from "../sdk/client-registry";
+import type {
+  CookieStoreLike,
+  SessionCookieSpec,
+} from "../session/cookie-store";
 import { createSessionScheduler } from "../session/session-scheduler";
 import {
+  P2P_LOOPBACK_TOKEN_COOKIE,
   deterministicP2PLocalPort,
   encodeP2PPublicKeyBase64Url,
   p2pLoopbackUrl,
@@ -29,6 +34,32 @@ function createMemoryStorage(): SecureStorageLike & {
       map.delete(key);
     },
     entries: () => Object.fromEntries(map.entries()),
+  };
+}
+
+function createFakeCookieStore(): CookieStoreLike & {
+  cookiesByHost: Map<string, Map<string, SessionCookieSpec>>;
+  clearedUrls: string[];
+} {
+  const cookiesByHost = new Map<string, Map<string, SessionCookieSpec>>();
+  const clearedUrls: string[] = [];
+  return {
+    cookiesByHost,
+    clearedUrls,
+    async set(url, cookie) {
+      const host = new URL(url).hostname;
+      let jar = cookiesByHost.get(host);
+      if (!jar) {
+        jar = new Map();
+        cookiesByHost.set(host, jar);
+      }
+      jar.set(cookie.name, cookie);
+    },
+    async clearForUrl(url) {
+      clearedUrls.push(url);
+      const host = new URL(url).hostname;
+      cookiesByHost.delete(host);
+    },
   };
 }
 
@@ -119,20 +150,35 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
     expect(withSecret.success).toBe(false);
   });
 
-  it("ensures the P2P loopback tunnel before delegating to activateDirect (unsigned & signed-in)", async () => {
-    const serverPublicKey = generateServerKeyB64Url();
-    const deterministicPort = deterministicP2PLocalPort(serverPublicKey);
-    const fallbackPort = 59_123;
-    const p2pProfile: DirectServerProfile = {
-      id: "p2p_1",
+  it("ensures tunnel before activateDirect, switches cleanly between two P2P profiles, releases old tunnel, and isolates loopback cookies", async () => {
+    const keyA = generateServerKeyB64Url();
+    const portA = deterministicP2PLocalPort(keyA);
+    const fallbackPortA = 59_123;
+    const profileA: DirectServerProfile = {
+      id: "p2p_a",
       mode: "direct",
-      serverUrl: p2pLoopbackUrl(deterministicPort),
-      label: "My Host",
+      serverUrl: p2pLoopbackUrl(portA),
+      label: "Peer A",
       createdAt: 0,
-      access: { credentialId: "acc_p2p" },
+      access: { credentialId: "acc_peer_a" },
       p2p: {
-        serverPublicKey,
-        localPort: deterministicPort,
+        serverPublicKey: keyA,
+        localPort: portA,
+      },
+    };
+
+    const keyB = generateServerKeyB64Url();
+    const portB = deterministicP2PLocalPort(keyB);
+    const profileB: DirectServerProfile = {
+      id: "p2p_b",
+      mode: "direct",
+      serverUrl: p2pLoopbackUrl(portB),
+      label: "Peer B",
+      createdAt: 1,
+      access: { credentialId: "acc_peer_b" },
+      p2p: {
+        serverPublicKey: keyB,
+        localPort: portB,
       },
     };
 
@@ -144,44 +190,76 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
       },
     });
     const appState = fakeAppState();
-    const cookies: { url: string; name: string; value: string }[] = [];
-    const portUpdates: { id: string; url: string; port: number }[] = [];
+    const cookieStore = createFakeCookieStore();
+    const portUpdates: Array<{ id: string; url: string; port: number }> = [];
+    const releasedPeers: string[] = [];
 
-    let resolveTunnel!: (value: {
+    let resolveTunnelA!: (value: {
       localPort: number;
       localBaseUrl: string;
+      loopbackToken: string;
     }) => void;
-    const ensureP2PTunnel = vi.fn(
-      () =>
-        new Promise<{ localPort: number; localBaseUrl: string }>((resolve) => {
-          resolveTunnel = resolve;
-        }),
-    );
+    const ensureP2PTunnel = vi.fn((profile: DirectServerProfile) => {
+      if (profile.id === "p2p_a") {
+        return new Promise<{
+          localPort: number;
+          localBaseUrl: string;
+          loopbackToken: string;
+        }>((resolve) => {
+          resolveTunnelA = resolve;
+        });
+      }
+      return Promise.resolve({
+        localPort: portB,
+        localBaseUrl: p2pLoopbackUrl(portB),
+        loopbackToken: "tok_peer_b",
+      });
+    });
 
-    const deviceAuth: DirectDeviceAuth = {
-      profileId: p2pProfile.id,
-      serverOrigin: p2pLoopbackUrl(fallbackPort),
-      credentialId: "acc_p2p",
-      fetch: (input, init) => fetch(input, init),
-      mintBrowserSession: async (): Promise<DeviceBrowserSession> => ({
-        token: "bbs_p2p_cookie",
-        cookieName: `bb_session_${fallbackPort}`,
-        expiresAt: Date.now() + 3_600_000,
-      }),
-      websocketUrl: async (url) => url,
-      onRevoked: () => () => {},
-    };
+    const authByProfileId = new Map<string, DirectDeviceAuth>([
+      [
+        "p2p_a",
+        {
+          profileId: "p2p_a",
+          serverOrigin: p2pLoopbackUrl(fallbackPortA),
+          credentialId: "acc_peer_a",
+          fetch: (input, init) => fetch(input, init),
+          mintBrowserSession: async (): Promise<DeviceBrowserSession> => ({
+            token: "bbs_peer_a_secret",
+            cookieName: `bb_session_${fallbackPortA}`,
+            expiresAt: Date.now() + 3_600_000,
+          }),
+          websocketUrl: async (url) => url,
+          onRevoked: () => () => {},
+        },
+      ],
+      [
+        "p2p_b",
+        {
+          profileId: "p2p_b",
+          serverOrigin: p2pLoopbackUrl(portB),
+          credentialId: "acc_peer_b",
+          fetch: (input, init) => fetch(input, init),
+          mintBrowserSession: async (): Promise<DeviceBrowserSession> => ({
+            token: "bbs_peer_b_secret",
+            cookieName: `bb_session_${portB}`,
+            expiresAt: Date.now() + 3_600_000,
+          }),
+          websocketUrl: async (url) => url,
+          onRevoked: () => () => {},
+        },
+      ],
+    ]);
 
     const connector = createActiveProfileConnector({
       registry,
       appState,
-      cookieStore: {
-        set: async (url, cookie) => {
-          cookies.push({ url, name: cookie.name, value: cookie.value });
-        },
-      },
-      deviceAuthFor: async () => deviceAuth,
+      cookieStore,
+      deviceAuthFor: async (profile) => authByProfileId.get(profile.id) ?? null,
       ensureP2PTunnel,
+      releaseP2PTunnel: (profile) => {
+        releasedPeers.push(profile.p2p.serverPublicKey);
+      },
       onP2PTunnelUrlChanged: (profileId, serverUrl, localPort) => {
         portUpdates.push({ id: profileId, url: serverUrl, port: localPort });
       },
@@ -199,40 +277,61 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
         }),
     });
 
-    connector.activate(p2pProfile);
+    connector.activate(profileA);
     expect(ensureP2PTunnel).toHaveBeenCalledTimes(1);
     expect(connector.getSnapshot()?.session).toEqual({
       status: "authenticating",
     });
     expect(sockets.sockets).toHaveLength(0);
 
-    resolveTunnel({
-      localPort: fallbackPort,
-      localBaseUrl: p2pLoopbackUrl(fallbackPort),
+    resolveTunnelA({
+      localPort: fallbackPortA,
+      localBaseUrl: p2pLoopbackUrl(fallbackPortA),
+      loopbackToken: "tok_peer_a",
     });
     await vi.advanceTimersByTimeAsync(0);
 
     expect(portUpdates).toEqual([
       {
-        id: "p2p_1",
-        url: `http://127.0.0.1:${fallbackPort}`,
-        port: fallbackPort,
+        id: "p2p_a",
+        url: `http://127.0.0.1:${fallbackPortA}`,
+        port: fallbackPortA,
       },
     ]);
-    expect(
-      cookies.some((c) => c.url === `http://127.0.0.1:${fallbackPort}`),
-    ).toBe(true);
     expect(sockets.sockets).toHaveLength(1);
-    expect(sockets.latest().url).toBe(`ws://127.0.0.1:${fallbackPort}/ws`);
+    expect(sockets.latest().url).toBe(`ws://127.0.0.1:${fallbackPortA}/ws`);
     expect(connector.getSnapshot()?.session).toEqual({ status: "idle" });
     expect(connector.getSnapshot()?.profile.serverUrl).toBe(
-      `http://127.0.0.1:${fallbackPort}`,
+      `http://127.0.0.1:${fallbackPortA}`,
     );
 
+    const jarAfterA = cookieStore.cookiesByHost.get("127.0.0.1");
+    expect(jarAfterA?.get(P2P_LOOPBACK_TOKEN_COOKIE)?.value).toBe("tok_peer_a");
+    expect(jarAfterA?.get(`bb_session_${fallbackPortA}`)?.value).toBe(
+      "bbs_peer_a_secret",
+    );
+
+    connector.activate(profileB);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(releasedPeers).toEqual([keyA]);
+    expect(sockets.sockets).toHaveLength(2);
+    expect(sockets.latest().url).toBe(`ws://127.0.0.1:${portB}/ws`);
+
+    const jarAfterB = cookieStore.cookiesByHost.get("127.0.0.1");
+    expect(jarAfterB?.get(P2P_LOOPBACK_TOKEN_COOKIE)?.value).toBe("tok_peer_b");
+    expect(jarAfterB?.get(`bb_session_${portB}`)?.value).toBe(
+      "bbs_peer_b_secret",
+    );
+    expect(jarAfterB?.has(`bb_session_${fallbackPortA}`)).toBe(false);
+
     connector.activate(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(releasedPeers).toEqual([keyA, keyB]);
+    expect(cookieStore.cookiesByHost.has("127.0.0.1")).toBe(false);
   });
 
-  it("reports tunnel errors and retries when foregrounded, while ignoring late resolutions after switch", async () => {
+  it("reports tunnel errors and retries when foregrounded", async () => {
     const serverPublicKey = generateServerKeyB64Url();
     const port = deterministicP2PLocalPort(serverPublicKey);
     const p2pProfile: DirectServerProfile = {
@@ -259,13 +358,17 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
       if (attempt === 1) {
         throw new Error("DHT peer offline");
       }
-      return { localPort: port, localBaseUrl: p2pLoopbackUrl(port) };
+      return {
+        localPort: port,
+        localBaseUrl: p2pLoopbackUrl(port),
+        loopbackToken: "tok_retry_ok",
+      };
     });
 
     const connector = createActiveProfileConnector({
       registry,
       appState,
-      cookieStore: { set: async () => true },
+      cookieStore: createFakeCookieStore(),
       deviceAuthFor: async () => null,
       ensureP2PTunnel,
       createSessionScheduler: () =>

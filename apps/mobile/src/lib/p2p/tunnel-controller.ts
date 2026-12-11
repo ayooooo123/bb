@@ -1,13 +1,16 @@
 import type { AppStateLike } from "../realtime/app-state";
 import {
+  P2P_LOOPBACK_TOKEN_HEADER,
+  P2P_LOOPBACK_TOKEN_QUERY,
+  type BbHolepunchP2pBridge,
+  type P2PTunnelEvent,
+  type StartedP2PTunnel,
+} from "./bridge-types";
+import {
   deterministicP2PLocalPort,
+  P2P_LOOPBACK_HOST,
   p2pLoopbackUrl,
 } from "./deterministic-port";
-import type {
-  BbHolepunchP2pBridge,
-  P2PTunnelEvent,
-  StartedP2PTunnel,
-} from "./bridge-types";
 
 export const BACKGROUND_SUSPEND_GRACE_MS = 15_000;
 
@@ -26,6 +29,7 @@ export interface ActiveP2PTunnel {
   localBaseUrl: string;
   clientPublicKey: string;
   deviceId: string;
+  loopbackToken: string;
   status: "ready";
 }
 
@@ -40,6 +44,60 @@ export interface MobileP2PTunnelControllerDeps {
 interface PendingStartEntry {
   promise: Promise<ActiveP2PTunnel>;
   withPairingSecret: boolean;
+  cancelled: boolean;
+}
+
+function parseLoopbackPort(rawUrl: string): number | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname !== P2P_LOOPBACK_HOST) return null;
+    const port = Number(parsed.port);
+    return Number.isInteger(port) && port > 0 && port <= 65_535 ? port : null;
+  } catch {
+    return null;
+  }
+}
+
+export function withP2PLoopbackFetchHeader(
+  baseFetch: typeof fetch,
+  resolveToken: (url: string) => string | null,
+): typeof fetch {
+  return (input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const token = resolveToken(rawUrl);
+    if (token === null || token.length === 0) {
+      return baseFetch(input, init);
+    }
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+    headers.set(P2P_LOOPBACK_TOKEN_HEADER, token);
+    return baseFetch(input, { ...init, headers });
+  };
+}
+
+export function appendP2PLoopbackTokenToSocketUrl(
+  socketUrl: string,
+  token: string | null,
+): string {
+  if (token === null || token.length === 0) {
+    return socketUrl;
+  }
+  try {
+    const parsed = new URL(socketUrl);
+    if (parsed.hostname !== P2P_LOOPBACK_HOST) {
+      return socketUrl;
+    }
+    parsed.searchParams.set(P2P_LOOPBACK_TOKEN_QUERY, token);
+    return parsed.toString();
+  } catch {
+    return socketUrl;
+  }
 }
 
 export class MobileP2PTunnelController {
@@ -95,6 +153,17 @@ export class MobileP2PTunnelController {
     return this.activeByPeer.get(serverPublicKey) ?? null;
   }
 
+  getLoopbackTokenForUrl(rawUrl: string): string | null {
+    const port = parseLoopbackPort(rawUrl);
+    if (port === null) return null;
+    for (const active of this.activeByPeer.values()) {
+      if (active.localPort === port && active.loopbackToken.length > 0) {
+        return active.loopbackToken;
+      }
+    }
+    return null;
+  }
+
   ensureTunnel(options: EnsureP2PTunnelOptions): Promise<ActiveP2PTunnel> {
     if (this.disposed) {
       return Promise.reject(
@@ -123,6 +192,7 @@ export class MobileP2PTunnelController {
     const inflight = this.inflightByPeer.get(serverPublicKey);
     if (
       inflight !== undefined &&
+      !inflight.cancelled &&
       inflight.withPairingSecret === hasPairingSecret
     ) {
       return inflight.promise;
@@ -138,6 +208,12 @@ export class MobileP2PTunnelController {
     const localPort =
       options.localPort ?? deterministicP2PLocalPort(serverPublicKey);
 
+    const pendingEntry: PendingStartEntry = {
+      promise: Promise.resolve() as unknown as Promise<ActiveP2PTunnel>,
+      withPairingSecret: hasPairingSecret,
+      cancelled: false,
+    };
+
     const startPromise: Promise<ActiveP2PTunnel> = this.bridge
       .startTunnel({
         serverPublicKey,
@@ -147,9 +223,9 @@ export class MobileP2PTunnelController {
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       })
       .then((started: StartedP2PTunnel) => {
-        if (this.disposed) {
+        if (this.disposed || pendingEntry.cancelled) {
           this.bridge.stopTunnel(started.tunnelId);
-          throw new Error("MobileP2PTunnelController disposed during start.");
+          throw new Error("MobileP2PTunnelController cancelled start.");
         }
         const active: ActiveP2PTunnel = {
           tunnelId: started.tunnelId,
@@ -158,6 +234,7 @@ export class MobileP2PTunnelController {
           localBaseUrl: p2pLoopbackUrl(started.port),
           clientPublicKey: started.clientPublicKey,
           deviceId: started.deviceId,
+          loopbackToken: started.loopbackToken,
           status: "ready",
         };
         const previous = this.activeByPeer.get(serverPublicKey);
@@ -171,19 +248,22 @@ export class MobileP2PTunnelController {
       })
       .finally(() => {
         const current = this.inflightByPeer.get(serverPublicKey);
-        if (current?.promise === startPromise) {
+        if (current === pendingEntry) {
           this.inflightByPeer.delete(serverPublicKey);
         }
       });
 
-    this.inflightByPeer.set(serverPublicKey, {
-      promise: startPromise,
-      withPairingSecret: hasPairingSecret,
-    });
+    pendingEntry.promise = startPromise;
+    this.inflightByPeer.set(serverPublicKey, pendingEntry);
     return startPromise;
   }
 
   stopTunnelForPeer(serverPublicKey: string): void {
+    const inflight = this.inflightByPeer.get(serverPublicKey);
+    if (inflight !== undefined) {
+      inflight.cancelled = true;
+      this.inflightByPeer.delete(serverPublicKey);
+    }
     const active = this.activeByPeer.get(serverPublicKey);
     if (active === undefined) {
       return;
@@ -194,6 +274,10 @@ export class MobileP2PTunnelController {
   }
 
   stopAllTunnels(): void {
+    for (const entry of this.inflightByPeer.values()) {
+      entry.cancelled = true;
+    }
+    this.inflightByPeer.clear();
     for (const active of Array.from(this.activeByPeer.values())) {
       this.bridge.stopTunnel(active.tunnelId);
     }
@@ -255,7 +339,6 @@ export class MobileP2PTunnelController {
     this.appStateSubscription = null;
     this.eventSubscription.remove();
     this.stopAllTunnels();
-    this.inflightByPeer.clear();
   }
 
   private scheduleBackgroundSuspend(): void {
@@ -285,6 +368,39 @@ export class MobileP2PTunnelController {
     if (this.disposed) return;
     if (event.type === "network-changed") {
       this.onNetworkChanged?.();
+      return;
+    }
+    if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
+      this.warmedUp = false;
+      this.suspended = false;
+      const evicted = Array.from(this.activeByPeer.keys());
+      this.activeByPeer.clear();
+      this.peerByTunnelId.clear();
+      for (const peerKey of evicted) {
+        this.onTunnelClosed?.(peerKey, event.message ?? event.code);
+      }
+      return;
+    }
+    if (
+      event.type === "ready" &&
+      typeof event.port === "number" &&
+      event.port > 0
+    ) {
+      const peerKey = this.peerByTunnelId.get(event.tunnelId);
+      if (peerKey !== undefined) {
+        const existing = this.activeByPeer.get(peerKey);
+        if (existing !== undefined) {
+          this.activeByPeer.set(peerKey, {
+            ...existing,
+            localPort: event.port,
+            localBaseUrl: p2pLoopbackUrl(event.port),
+            clientPublicKey: event.clientPublicKey ?? existing.clientPublicKey,
+            deviceId: event.deviceId ?? existing.deviceId,
+            loopbackToken: event.loopbackToken ?? existing.loopbackToken,
+            status: "ready",
+          });
+        }
+      }
       return;
     }
     if (

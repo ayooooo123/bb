@@ -1,3 +1,7 @@
+export const P2P_LOOPBACK_TOKEN_HEADER = "X-BB-P2P-Token";
+export const P2P_LOOPBACK_TOKEN_COOKIE = "__bb_p2p_token";
+export const P2P_LOOPBACK_TOKEN_QUERY = "__bb_p2p_token";
+
 export type P2PTunnelStatus =
   | "connecting"
   | "ready"
@@ -13,6 +17,7 @@ export interface P2PTunnelEvent {
   port?: number;
   clientPublicKey?: string;
   deviceId?: string;
+  loopbackToken?: string;
   reason?: string;
   message?: string;
   code?: string;
@@ -33,6 +38,7 @@ export interface StartedP2PTunnel {
   status: "ready";
   clientPublicKey: string;
   deviceId: string;
+  loopbackToken: string;
 }
 
 export interface BbHolepunchP2pBridge {
@@ -43,5 +49,7 @@ export interface BbHolepunchP2pBridge {
   suspend(): void;
   resume(): void;
   networkChanged(): void;
-  onTunnelEvent(listener: (event: P2PTunnelEvent) => void): { remove(): void };
+  onTunnelEvent(listener: (event: P2PTunnelEvent) => void): {
+    remove(): void;
+  };
 }
