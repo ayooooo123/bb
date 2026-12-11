@@ -694,10 +694,124 @@ describe("MobileP2PTunnelController", () => {
       workletGeneration: 2,
       lifecycleSeq: 5,
     });
+    vi.advanceTimersByTime(20_000);
+    expect(stoppedIds).toEqual([1]);
+
+    emit({
+      type: "status",
+      tunnelId: 2,
+      status: "connecting",
+      workletGeneration: 2,
+    });
     vi.advanceTimersByTime(3_999);
     expect(stoppedIds).toEqual([1]);
     vi.advanceTimersByTime(1);
     await pPreemptedRejection;
+    expect(stoppedIds).toEqual([1, 2]);
+
+    client.dispose();
+  });
+
+  it("ignores an earlier queued same-generation active event right after a deferred startTunnel ack until that tunnel dials or a newer lifecycleSeq arrives", async () => {
+    const listeners = new Set<(event: P2PTunnelEvent) => void>();
+    const stoppedIds: number[] = [];
+    let nextAck: {
+      workletGeneration: number;
+      deferred: boolean;
+      lifecycleSeq?: number;
+    } = {
+      workletGeneration: 2,
+      deferred: true,
+      lifecycleSeq: 2,
+    };
+    const emit = (event: P2PTunnelEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    const fakeNative: NativeBbHolepunchP2pModule = {
+      handlesBackgroundSuspendNatively: true,
+      isAvailable: () => true,
+      warmup() {},
+      startTunnel() {
+        return nextAck;
+      },
+      stopTunnel(tunnelId) {
+        stoppedIds.push(tunnelId);
+      },
+      suspend() {},
+      resume() {},
+      networkChanged() {},
+      setRelayThrough() {},
+      setBackgroundSuspendGraceMs() {},
+      addListener(_name, listener) {
+        listeners.add(listener);
+        return {
+          remove() {
+            listeners.delete(listener);
+          },
+        };
+      },
+    };
+
+    const client = createBbHolepunchP2pClient(fakeNative);
+
+    const pWithSeq = client.startTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      localPort: 54_001,
+      timeoutMs: 3_000,
+    });
+    const pWithSeqRejection = expect(pWithSeq).rejects.toThrow(/Timed out/u);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "active",
+      workletGeneration: 2,
+      lifecycleSeq: 1,
+    });
+    vi.advanceTimersByTime(20_000);
+    expect(stoppedIds).toEqual([]);
+
+    emit({
+      type: "status",
+      tunnelId: 1,
+      status: "connecting",
+      workletGeneration: 2,
+    });
+    vi.advanceTimersByTime(2_999);
+    expect(stoppedIds).toEqual([]);
+    vi.advanceTimersByTime(1);
+    await pWithSeqRejection;
+    expect(stoppedIds).toEqual([1]);
+
+    nextAck = { workletGeneration: 2, deferred: true };
+    const pWithoutSeq = client.startTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      localPort: 54_002,
+      timeoutMs: 2_500,
+    });
+    const pWithoutSeqRejection =
+      expect(pWithoutSeq).rejects.toThrow(/Timed out/u);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "active",
+      workletGeneration: 2,
+      lifecycleSeq: 2,
+    });
+    vi.advanceTimersByTime(20_000);
+    expect(stoppedIds).toEqual([1]);
+
+    emit({
+      type: "status",
+      tunnelId: 2,
+      status: "reconnecting",
+      workletGeneration: 2,
+    });
+    vi.advanceTimersByTime(2_499);
+    expect(stoppedIds).toEqual([1]);
+    vi.advanceTimersByTime(1);
+    await pWithoutSeqRejection;
     expect(stoppedIds).toEqual([1, 2]);
 
     client.dispose();

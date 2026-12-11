@@ -75,6 +75,11 @@ internal class BackgroundSuspendCoordinator(
 
   fun currentGraceMs(): Long = synchronized(lock) { graceMs }
 
+  /**
+   * Must be invoked under [lock]. Returns the latest monotonic lifecycle sequence allocated so far.
+   */
+  fun currentLifecycleSeqLocked(): Long = lifecycleSeq
+
   fun seedStartedActivity(activityId: Int) {
     seedInitialVisibility(startedActivityId = activityId, initiallyForeground = true)
   }
@@ -181,6 +186,24 @@ internal class BackgroundSuspendCoordinator(
       }
       configChangeInProgress = false
       cancelConfigChangeFallbackLocked()
+      enterBackgroundLocked()
+    }
+  }
+
+  /**
+   * Reconciles a process-level `ON_STOP` callback from `ProcessLifecycleOwner`.
+   *
+   * When cold attach fell back to `ProcessLifecycleOwner` while `currentActivity == null` inside
+   * its 700ms stop debounce window, this ensures the delayed `ON_STOP` transitions to background
+   * once no started activities exist and no configuration change is in progress. Ignored when
+   * real activities are started or when already backgrounded.
+   */
+  fun onProcessBackgrounded() {
+    synchronized(lock) {
+      if (startedActivityIds.isNotEmpty() || configChangeInProgress || inBackground) {
+        return
+      }
+      hasObservedActivityCallback = true
       enterBackgroundLocked()
     }
   }

@@ -116,6 +116,7 @@ export interface StartedP2PTunnel {
 export interface NativeStartTunnelAck {
   workletGeneration?: number;
   deferred?: boolean;
+  lifecycleSeq?: number;
 }
 
 export interface NativeBbHolepunchP2pModule {
@@ -161,8 +162,8 @@ function positiveInt(value: unknown): number | null {
 
 interface PendingTunnelStart {
   tunnelId: number;
-  pauseTimer(): void;
-  resumeTimer(): void;
+  pauseTimer(lifecycleSeq: number | null): void;
+  resumeTimer(lifecycleSeq: number | null, force?: boolean): void;
   handleEvent(event: P2PTunnelEvent): void;
 }
 
@@ -196,13 +197,17 @@ export function createBbHolepunchP2pClient(
   const isNativeBackgroundManaged = (): boolean =>
     native?.handlesBackgroundSuspendNatively === true && native.isAvailable();
 
-  const updateEngineSuspended = (nextSuspended: boolean): void => {
+  const updateEngineSuspended = (
+    nextSuspended: boolean,
+    lifecycleSeq: number | null,
+    force = false,
+  ): void => {
     engineSuspended = nextSuspended;
     for (const pending of Array.from(pendingStarts)) {
       if (nextSuspended) {
-        pending.pauseTimer();
+        pending.pauseTimer(lifecycleSeq);
       } else {
-        pending.resumeTimer();
+        pending.resumeTimer(lifecycleSeq, force);
       }
     }
   };
@@ -223,7 +228,7 @@ export function createBbHolepunchP2pClient(
         if (fatalSeq !== null && fatalSeq > cursor.lifecycleSeq) {
           cursor.lifecycleSeq = fatalSeq;
         }
-        updateEngineSuspended(false);
+        updateEngineSuspended(false, fatalSeq, true);
       }
       for (const pending of Array.from(pendingStarts)) {
         pending.handleEvent(event);
@@ -239,14 +244,15 @@ export function createBbHolepunchP2pClient(
       return;
     }
     if (event.tunnelId === 0 && event.type === "status") {
+      const eventSeq = positiveInt(event.lifecycleSeq);
       if (event.status === "suspended") {
-        updateEngineSuspended(true);
+        updateEngineSuspended(true, eventSeq);
       } else if (
         event.status === "active" ||
         event.status === "reconnecting" ||
         event.status === "ready"
       ) {
-        updateEngineSuspended(false);
+        updateEngineSuspended(false, eventSeq);
       }
     }
 
@@ -329,6 +335,8 @@ export function createBbHolepunchP2pClient(
         let settled = false;
         let boundWorkletGeneration = cursor.workletGeneration;
         let deferred = engineSuspended;
+        let deferMinLifecycleSeq = cursor.lifecycleSeq;
+        let requiresDialOrSuspendWatermark = false;
         let remainingTimeoutMs = timeoutMs;
         let deadlineAt: number | null = null;
         let timer: ReturnType<typeof setTimeout> | null = null;
@@ -384,8 +392,14 @@ export function createBbHolepunchP2pClient(
           timer = setTimeout(onTimeout, delay);
         };
 
-        const pauseTimer = (): void => {
+        const pauseTimer = (lifecycleSeq: number | null): void => {
           deferred = true;
+          if (lifecycleSeq !== null) {
+            if (lifecycleSeq > deferMinLifecycleSeq) {
+              deferMinLifecycleSeq = lifecycleSeq;
+            }
+            requiresDialOrSuspendWatermark = false;
+          }
           if (timer === null) return;
           clearTimeout(timer);
           timer = null;
@@ -395,7 +409,22 @@ export function createBbHolepunchP2pClient(
           }
         };
 
-        const resumeTimer = (): void => {
+        const resumeTimer = (
+          lifecycleSeq: number | null,
+          force = false,
+        ): void => {
+          if (!force && deferred) {
+            if (requiresDialOrSuspendWatermark) {
+              return;
+            }
+            if (
+              deferMinLifecycleSeq > 0 &&
+              (lifecycleSeq === null || lifecycleSeq <= deferMinLifecycleSeq)
+            ) {
+              return;
+            }
+          }
+          requiresDialOrSuspendWatermark = false;
           deferred = false;
           armTimer();
         };
@@ -433,7 +462,14 @@ export function createBbHolepunchP2pClient(
             }
             if (event.type === "status") {
               if (event.status === "suspended") {
-                pauseTimer();
+                pauseTimer(positiveInt(event.lifecycleSeq));
+                return;
+              }
+              if (
+                event.status === "connecting" ||
+                event.status === "reconnecting"
+              ) {
+                resumeTimer(null, true);
                 return;
               }
               if (event.status === "closed") {
@@ -492,6 +528,7 @@ export function createBbHolepunchP2pClient(
           if (ack && typeof ack === "object") {
             const prevGen = cursor.workletGeneration;
             const ackGen = positiveInt(ack.workletGeneration);
+            const ackSeq = positiveInt(ack.lifecycleSeq);
             if (ackGen !== null) {
               boundWorkletGeneration = ackGen;
               if (ackGen > cursor.workletGeneration) {
@@ -502,6 +539,16 @@ export function createBbHolepunchP2pClient(
               deferred = ack.deferred;
               if (ackGen !== null && ackGen > prevGen) {
                 engineSuspended = ack.deferred;
+              }
+              if (ack.deferred) {
+                if (ackSeq !== null) {
+                  if (ackSeq > deferMinLifecycleSeq) {
+                    deferMinLifecycleSeq = ackSeq;
+                  }
+                  requiresDialOrSuspendWatermark = false;
+                } else {
+                  requiresDialOrSuspendWatermark = isNativeBackgroundManaged();
+                }
               }
             } else if (ackGen !== null && ackGen > prevGen) {
               engineSuspended = false;
@@ -527,14 +574,14 @@ export function createBbHolepunchP2pClient(
 
     suspend(): void {
       if (!isNativeBackgroundManaged()) {
-        updateEngineSuspended(true);
+        updateEngineSuspended(true, null, true);
       }
       native?.suspend();
     },
 
     resume(): void {
       if (!isNativeBackgroundManaged()) {
-        updateEngineSuspended(false);
+        updateEngineSuspended(false, null, true);
       }
       native?.resume();
     },
@@ -552,7 +599,7 @@ export function createBbHolepunchP2pClient(
       nativeSubscription = null;
       listeners.clear();
       for (const pending of Array.from(pendingStarts)) {
-        pending.pauseTimer();
+        pending.pauseTimer(null);
       }
       pendingStarts.clear();
       engineSuspended = false;

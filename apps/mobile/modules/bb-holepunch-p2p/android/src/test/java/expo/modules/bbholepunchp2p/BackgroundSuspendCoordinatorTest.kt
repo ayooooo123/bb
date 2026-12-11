@@ -409,4 +409,42 @@ class BackgroundSuspendCoordinatorTest {
     assertFalse(h3.coordinator.isInBackground)
     assertEquals(0, h3.scheduler.activeEntries().size)
   }
+
+  @Test
+  fun processLifecycleOnStopReconcilesFallbackForegroundSeedWithoutOverridingActiveActivities() {
+    // Cold attach fell back to ProcessLifecycleOwner during its 700ms ON_STOP debounce window.
+    val h = Harness()
+    h.coordinator.attachVisibilityObserver {
+      InitialVisibility(startedActivityId = null, initiallyForeground = true)
+    }
+    assertFalse(h.coordinator.isInBackground)
+    assertEquals(0, h.coordinator.startedActivityCount)
+
+    h.startWorklet()
+    assertEquals(0, h.scheduler.activeEntries().size)
+
+    // Delayed ProcessLifecycleOwner ON_STOP arrives -> transitions cleanly to background and arms grace timer.
+    h.coordinator.onProcessBackgrounded()
+    assertTrue(h.coordinator.isInBackground)
+    assertEquals(1, h.scheduler.activeEntries().size)
+    assertEquals(15_000L, h.scheduler.activeEntries().single().delayMs)
+
+    // Repeated ON_STOP while already backgrounded must not reset deadline or double-schedule.
+    h.clock.advanceBy(5_000L)
+    h.coordinator.onProcessBackgrounded()
+    assertEquals(1, h.scheduler.activeEntries().size)
+    h.scheduler.advanceTimeAndRunDue(10_000L)
+    assertTrue(h.coordinator.isNativeSuspended)
+    assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
+
+    // Once a real activity starts, ON_STOP from ProcessLifecycleOwner must be ignored.
+    h.coordinator.onActivityStarted(505)
+    assertFalse(h.coordinator.isInBackground)
+    assertFalse(h.coordinator.isNativeSuspended)
+    assertEquals(listOf(LifecycleCommand(1L, 2L)), h.callbacks.resumeCalls)
+
+    h.coordinator.onProcessBackgrounded()
+    assertFalse(h.coordinator.isInBackground)
+    assertEquals(0, h.scheduler.activeEntries().size)
+  }
 }

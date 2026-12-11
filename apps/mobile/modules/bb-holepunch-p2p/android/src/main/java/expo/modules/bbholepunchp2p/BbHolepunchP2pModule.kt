@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import expo.modules.kotlin.modules.Module
@@ -54,6 +55,7 @@ class BbHolepunchP2pModule : Module() {
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var registeredApplication: Application? = null
   private var activityLifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
+  private var processLifecycleObserver: LifecycleEventObserver? = null
   private var destroyed: Boolean = false
   private val hasSeenInitialNetwork = AtomicBoolean(false)
 
@@ -168,10 +170,12 @@ class BbHolepunchP2pModule : Module() {
         backgroundSuspendCoordinator.enforceBackgroundDeadlineBeforeStartLocked()
         val workletGeneration = backgroundSuspendCoordinator.currentWorkletGeneration
         val deferred = backgroundSuspendCoordinator.isSuspendedLocked()
+        val lifecycleSeq = backgroundSuspendCoordinator.currentLifecycleSeqLocked()
         sendIpcFrameLocked(OP_START_TUNNEL, tunnelId, payloadBytes)
         mapOf(
           "workletGeneration" to workletGeneration.toDouble(),
-          "deferred" to deferred
+          "deferred" to deferred,
+          "lifecycleSeq" to lifecycleSeq.toDouble()
         )
       }
     }
@@ -276,10 +280,19 @@ class BbHolepunchP2pModule : Module() {
 
             override fun onActivityDestroyed(activity: Activity) = Unit
           }
+          val processObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+              backgroundSuspendCoordinator.onProcessBackgrounded()
+            }
+          }
           backgroundSuspendCoordinator.attachVisibilityObserver {
             app.registerActivityLifecycleCallbacks(callbacks)
             registeredApplication = app
             activityLifecycleCallbacks = callbacks
+            runCatching {
+              ProcessLifecycleOwner.get().lifecycle.addObserver(processObserver)
+              processLifecycleObserver = processObserver
+            }
             sampleInitialVisibilityOnMainThread()
           }
         }
@@ -307,14 +320,29 @@ class BbHolepunchP2pModule : Module() {
   private fun unregisterActivityLifecycleCallbacks() {
     val app: Application?
     val callbacks: Application.ActivityLifecycleCallbacks?
+    val processObserver: LifecycleEventObserver?
     synchronized(lock) {
       app = registeredApplication
       callbacks = activityLifecycleCallbacks
+      processObserver = processLifecycleObserver
       registeredApplication = null
       activityLifecycleCallbacks = null
+      processLifecycleObserver = null
     }
     if (app != null && callbacks != null) {
       runCatching { app.unregisterActivityLifecycleCallbacks(callbacks) }
+    }
+    if (processObserver != null) {
+      val removeObserver = {
+        runCatching {
+          ProcessLifecycleOwner.get().lifecycle.removeObserver(processObserver)
+        }
+      }
+      if (Looper.myLooper() == Looper.getMainLooper()) {
+        removeObserver()
+      } else {
+        Handler(Looper.getMainLooper()).post { removeObserver() }
+      }
     }
   }
 
