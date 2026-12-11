@@ -58,8 +58,12 @@ const FORK_OWNED_PREFIXES = [
 ];
 
 const FORK_OWNED_FILES = new Set([
+  ".github/workflows/holepunch-p2p-gate.yml",
   "config/bb-decloud-allowlist.json",
+  "docs/FORK_UPSTREAM_SYNC.md",
   "scripts/check-decloud.mjs",
+  "scripts/sync-upstream.mjs",
+  "scripts/sync-upstream.test.mjs",
 ]);
 
 function normalizePath(filePath) {
