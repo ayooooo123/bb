@@ -50,20 +50,71 @@ const RECONNECT_BACKOFF_MS = [250, 500, 1000, 2000, 5000];
 
 const CANONICAL_B64URL_32B_RE = /^[A-Za-z0-9_-]{43}$/;
 const HEX_32B_RE = /^[0-9a-fA-F]{64}$/;
-const BB_SESSION_PORT_COOKIE_RE = /^bb_session_(\d+)$/;
+const REJECT_CLOSE_TIMEOUT_MS = 250;
 
-function sanitizeErrorMessage(error) {
-  const raw =
-    error instanceof Error
-      ? error.message || error.name
-      : typeof error === "string"
-        ? error
-        : String(error);
-  return raw
-    .replace(/([?&](?:p|c|__bb_p2p_token)=)[^&\s"'`]+/gi, "$1[redacted]")
-    .replace(/(x-bb-p2p-token\s*:\s*)[^\r\n]+/gi, "$1[redacted]")
-    .replace(/(__bb_p2p_token=)[^;\s]+/gi, "$1[redacted]")
-    .slice(0, 512);
+const ALLOWED_PEER_AUTH_ERROR_CODES = new Set([
+  "invalid_token",
+  "unauthorized",
+  "pairing_disabled",
+  "rate_limited",
+  "auth_failed",
+  "device_revoked",
+  "protocol_mismatch",
+]);
+
+const PUBLIC_ERROR_MESSAGES = {
+  worklet_uncaught_exception: "P2P worklet encountered an unexpected error.",
+  worklet_unhandled_rejection: "P2P worklet encountered an unhandled error.",
+  worklet_startup_failed: "P2P worklet failed to start.",
+  worklet_fatal: "P2P worklet terminated unexpectedly.",
+  invalid_payload: "Invalid P2P tunnel request.",
+  invalid_server_key: "Invalid P2P server key.",
+  timeout: "Timed out opening P2P tunnel.",
+  dht_error: "P2P network initialization failed.",
+  stream_error: "P2P peer connection failed.",
+  connection_closed: "P2P connection closed.",
+  wire_fault: "P2P protocol error.",
+  auth_send_failed: "Failed to send P2P authentication request.",
+  ctrl_closed: "P2P control channel closed.",
+  ctrl_destroyed: "P2P control channel closed.",
+  ctrl_unavailable: "P2P control channel unavailable.",
+  invalid_auth_response: "Invalid authentication response from peer.",
+  invalid_token: "P2P pairing code is invalid or expired.",
+  unauthorized: "This device is not authorized by the P2P host.",
+  pairing_disabled: "P2P pairing is not currently active on the host.",
+  rate_limited: "Too many P2P pairing attempts; try again later.",
+  device_revoked: "This device has been revoked by the P2P host.",
+  protocol_mismatch: "Incompatible P2P protocol version.",
+  auth_failed: "Peer authentication rejected.",
+  tcp_mux_closed: "P2P tunnel stream closed.",
+  tcp_mux_error: "P2P tunnel stream error.",
+  loopback_bind_failed: "Failed to start local P2P loopback listener.",
+  pong_send_failed: "P2P keepalive failed.",
+  network_changed: "Network changed.",
+  replaced: "Tunnel replaced.",
+  stopped: "Tunnel stopped.",
+  engine_destroyed: "P2P worklet stopped.",
+};
+
+function publicErrorMessage(code) {
+  if (typeof code === "string" && code in PUBLIC_ERROR_MESSAGES) {
+    return PUBLIC_ERROR_MESSAGES[code];
+  }
+  return "P2P tunnel error.";
+}
+
+function normalizePeerAuthErrorCode(rawCode) {
+  if (
+    typeof rawCode === "string" &&
+    ALLOWED_PEER_AUTH_ERROR_CODES.has(rawCode)
+  ) {
+    return rawCode;
+  }
+  return "auth_failed";
+}
+
+function peerCookiePrefixFromHex(peerHex) {
+  return `bb_p2p_${peerHex.toLowerCase().slice(0, 16)}_`;
 }
 
 function encodeBase64Url(b4a, bytes) {
@@ -538,7 +589,7 @@ function stripTokenFromTarget(rawTarget) {
   return { target: rebuilt, queryToken };
 }
 
-function sanitizeCookieHeader(rawCookieValue, boundPort) {
+function sanitizeCookieHeader(rawCookieValue, cookiePrefix) {
   const pairs = rawCookieValue.split(";");
   const kept = [];
   let cookieToken = null;
@@ -547,7 +598,6 @@ function sanitizeCookieHeader(rawCookieValue, boundPort) {
     if (trimmed.length === 0) continue;
     const eqIndex = trimmed.indexOf("=");
     if (eqIndex <= 0) {
-      kept.push(trimmed);
       continue;
     }
     const name = trimmed.slice(0, eqIndex).trim();
@@ -556,11 +606,14 @@ function sanitizeCookieHeader(rawCookieValue, boundPort) {
       cookieToken = value;
       continue;
     }
-    const portMatch = BB_SESSION_PORT_COOKIE_RE.exec(name);
-    if (portMatch !== null && Number(portMatch[1]) !== boundPort) {
-      continue;
+    if (
+      typeof cookiePrefix === "string" &&
+      cookiePrefix.length > 0 &&
+      name.startsWith(cookiePrefix) &&
+      name.length > cookiePrefix.length
+    ) {
+      kept.push(`${name.slice(cookiePrefix.length)}=${value}`);
     }
-    kept.push(`${name}=${value}`);
   }
   return {
     cookieHeader: kept.length > 0 ? kept.join("; ") : null,
@@ -568,7 +621,18 @@ function sanitizeCookieHeader(rawCookieValue, boundPort) {
   };
 }
 
-function inspectAndRewriteHttpHead(b4a, headBytes, expectedToken, boundPort) {
+function hasConnectionUpgradeToken(connectionValue) {
+  return connectionValue
+    .split(",")
+    .some((token) => token.trim().toLowerCase() === "upgrade");
+}
+
+function inspectAndRewriteHttpHead(
+  b4a,
+  headBytes,
+  expectedToken,
+  cookiePrefix,
+) {
   const headText = b4a.toString(headBytes, "latin1");
   const lines = headText.split("\r\n");
   if (lines.length === 0) return null;
@@ -588,7 +652,8 @@ function inspectAndRewriteHttpHead(b4a, headBytes, expectedToken, boundPort) {
   const { target, queryToken } = stripTokenFromTarget(rawTarget);
   let headerToken = null;
   let cookieToken = null;
-  let hasUpgrade = false;
+  let hasUpgradeHeader = false;
+  let hasConnectionUpgrade = false;
   const parsedHeaders = [];
 
   for (let i = 1; i < lines.length; i += 1) {
@@ -604,7 +669,7 @@ function inspectAndRewriteHttpHead(b4a, headBytes, expectedToken, boundPort) {
       continue;
     }
     if (lower === "cookie") {
-      const sanitized = sanitizeCookieHeader(value, boundPort);
+      const sanitized = sanitizeCookieHeader(value, cookiePrefix);
       if (sanitized.cookieToken !== null) {
         cookieToken = sanitized.cookieToken;
       }
@@ -617,8 +682,11 @@ function inspectAndRewriteHttpHead(b4a, headBytes, expectedToken, boundPort) {
       }
       continue;
     }
-    if (lower === "upgrade") {
-      hasUpgrade = true;
+    if (lower === "upgrade" && value.length > 0) {
+      hasUpgradeHeader = true;
+    }
+    if (lower === "connection" && hasConnectionUpgradeToken(value)) {
+      hasConnectionUpgrade = true;
     }
     parsedHeaders.push({ name, lower, value });
   }
@@ -635,21 +703,95 @@ function inspectAndRewriteHttpHead(b4a, headBytes, expectedToken, boundPort) {
     return null;
   }
 
+  const isUpgrade = hasUpgradeHeader && hasConnectionUpgrade;
   const rewrittenLines = [`${method} ${target} ${httpVersion}`];
   for (const header of parsedHeaders) {
     if (
-      !hasUpgrade &&
-      (header.lower === "connection" || header.lower === "proxy-connection")
+      !isUpgrade &&
+      (header.lower === "connection" ||
+        header.lower === "proxy-connection" ||
+        header.lower === "keep-alive")
     ) {
       continue;
     }
     rewrittenLines.push(`${header.name}: ${header.value}`);
   }
-  if (!hasUpgrade) {
+  if (!isUpgrade) {
     rewrittenLines.push("Connection: close");
   }
 
-  return b4a.from(`${rewrittenLines.join("\r\n")}\r\n\r\n`, "latin1");
+  return {
+    headBytes: b4a.from(`${rewrittenLines.join("\r\n")}\r\n\r\n`, "latin1"),
+    isUpgrade,
+  };
+}
+
+function rewriteSetCookieValue(rawValue, cookiePrefix) {
+  if (typeof cookiePrefix !== "string" || cookiePrefix.length === 0) {
+    return rawValue;
+  }
+  const eqIndex = rawValue.indexOf("=");
+  if (eqIndex <= 0) {
+    return rawValue;
+  }
+  const name = rawValue.slice(0, eqIndex).trim();
+  const rest = rawValue.slice(eqIndex + 1);
+  if (name.length === 0 || name.startsWith(cookiePrefix)) {
+    return rawValue;
+  }
+  return `${cookiePrefix}${name}=${rest}`;
+}
+
+function rewriteHttpResponseHead(b4a, headBytes, cookiePrefix, isUpgrade) {
+  const headText = b4a.toString(headBytes, "latin1");
+  const lines = headText.split("\r\n");
+  if (lines.length === 0) {
+    return {
+      headBytes: b4a.concat([headBytes, b4a.from("\r\n\r\n", "latin1")]),
+      isInterim: false,
+      isSwitchingProtocols: false,
+    };
+  }
+
+  const statusLine = lines[0];
+  const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})(?:\s|$)/.exec(statusLine);
+  const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+  const isInterim = statusCode >= 100 && statusCode < 200 && statusCode !== 101;
+  const isSwitchingProtocols = statusCode === 101 && Boolean(isUpgrade);
+  const forceClose = !isInterim && !isSwitchingProtocols;
+
+  const rewrittenLines = [statusLine];
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.length === 0) continue;
+    const colon = line.indexOf(":");
+    if (colon <= 0) {
+      rewrittenLines.push(line);
+      continue;
+    }
+    const name = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    const lower = name.toLowerCase();
+    if (lower === "set-cookie") {
+      rewrittenLines.push(
+        `Set-Cookie: ${rewriteSetCookieValue(value, cookiePrefix)}`,
+      );
+      continue;
+    }
+    if (forceClose && (lower === "connection" || lower === "keep-alive")) {
+      continue;
+    }
+    rewrittenLines.push(`${name}: ${value}`);
+  }
+  if (forceClose) {
+    rewrittenLines.push("Connection: close");
+  }
+
+  return {
+    headBytes: b4a.from(`${rewrittenLines.join("\r\n")}\r\n\r\n`, "latin1"),
+    isInterim,
+    isSwitchingProtocols,
+  };
 }
 
 function findHttpHeadEnd(buf) {
@@ -1009,40 +1151,100 @@ function createTcpMultiplexer(wire, b4a, options) {
     },
   });
 
+  function writeToLocalSocket(entry, bytes) {
+    if (entry.closed || !bytes || bytes.byteLength === 0) return true;
+    if (entry.socket.destroyed || entry.socket.writable === false) {
+      cleanupStream(entry.streamId, true);
+      return false;
+    }
+    const projectedStreamBytes =
+      getSocketWritableLength(entry.socket) + bytes.byteLength;
+    const projectedTotalBytes = totalInboundWritableBytes() + bytes.byteLength;
+    if (
+      projectedStreamBytes > maxStreamWritableBytes ||
+      projectedTotalBytes > maxTotalWritableBytes
+    ) {
+      cleanupStream(entry.streamId, true);
+      return false;
+    }
+    const ok = entry.socket.write(bytes, () => {
+      maybeResumeInboundTransport();
+    });
+    if (!ok && !entry.localWritePaused) {
+      entry.localWritePaused = true;
+      safeSend(() => pauseMsg.send(entry.streamId));
+      entry.socket.once("drain", () => {
+        if (entry.closed || closed) return;
+        entry.localWritePaused = false;
+        safeSend(() => resumeMsg.send(entry.streamId));
+        maybeResumeInboundTransport();
+      });
+    }
+    maybePauseInboundTransport();
+    return true;
+  }
+
   const dataMsg = channel.addMessage({
     encoding: wire.createTcpDataFrameCodec(MAX_TCP_FRAME_BYTES),
     onmessage: (frame) => {
       const entry = streams.get(frame.streamId);
       if (!entry || entry.closed || entry.remoteEnded) return;
-      if (entry.socket.destroyed || entry.socket.writable === false) {
-        cleanupStream(frame.streamId, true);
+      if (entry.cookiePrefix && !entry.responseHeadDone) {
+        const incoming = b4a.from(frame.chunk);
+        entry.responseHeadBuf =
+          entry.responseHeadBuf && entry.responseHeadBuf.byteLength > 0
+            ? b4a.concat([entry.responseHeadBuf, incoming])
+            : incoming;
+        if (
+          entry.responseHeadBuf.byteLength >= 7 &&
+          b4a.toString(entry.responseHeadBuf.subarray(0, 7), "latin1") !==
+            "HTTP/1."
+        ) {
+          const passthrough = entry.responseHeadBuf;
+          entry.responseHeadBuf = null;
+          entry.responseHeadDone = true;
+          writeToLocalSocket(entry, passthrough);
+          return;
+        }
+        while (!entry.responseHeadDone && entry.responseHeadBuf) {
+          const headEnd = findHttpHeadEnd(entry.responseHeadBuf);
+          if (headEnd < 0) {
+            if (entry.responseHeadBuf.byteLength > MAX_HTTP_HEAD_BYTES) {
+              cleanupStream(frame.streamId, true);
+            }
+            return;
+          }
+          if (headEnd > MAX_HTTP_HEAD_BYTES) {
+            cleanupStream(frame.streamId, true);
+            return;
+          }
+          const rawHead = entry.responseHeadBuf.subarray(0, headEnd);
+          const remaining = entry.responseHeadBuf.subarray(headEnd + 4);
+          const rewritten = rewriteHttpResponseHead(
+            b4a,
+            rawHead,
+            entry.cookiePrefix,
+            entry.isUpgrade,
+          );
+          if (!writeToLocalSocket(entry, rewritten.headBytes)) {
+            return;
+          }
+          if (rewritten.isSwitchingProtocols) {
+            entry.upgraded = true;
+          }
+          entry.responseHeadBuf = remaining;
+          if (!rewritten.isInterim) {
+            entry.responseHeadDone = true;
+            const trailing = entry.responseHeadBuf;
+            entry.responseHeadBuf = null;
+            if (trailing.byteLength > 0) {
+              writeToLocalSocket(entry, trailing);
+            }
+          }
+        }
         return;
       }
-      const projectedStreamBytes =
-        getSocketWritableLength(entry.socket) + frame.chunk.byteLength;
-      const projectedTotalBytes =
-        totalInboundWritableBytes() + frame.chunk.byteLength;
-      if (
-        projectedStreamBytes > maxStreamWritableBytes ||
-        projectedTotalBytes > maxTotalWritableBytes
-      ) {
-        cleanupStream(frame.streamId, true);
-        return;
-      }
-      const ok = entry.socket.write(frame.chunk, () => {
-        maybeResumeInboundTransport();
-      });
-      if (!ok && !entry.localWritePaused) {
-        entry.localWritePaused = true;
-        safeSend(() => pauseMsg.send(frame.streamId));
-        entry.socket.once("drain", () => {
-          if (entry.closed || closed) return;
-          entry.localWritePaused = false;
-          safeSend(() => resumeMsg.send(frame.streamId));
-          maybeResumeInboundTransport();
-        });
-      }
-      maybePauseInboundTransport();
+      writeToLocalSocket(entry, frame.chunk);
     },
   });
 
@@ -1052,6 +1254,20 @@ function createTcpMultiplexer(wire, b4a, options) {
       const entry = streams.get(streamId);
       if (!entry || entry.closed || entry.remoteEnded) return;
       entry.remoteEnded = true;
+      if (
+        entry.responseHeadBuf &&
+        entry.responseHeadBuf.byteLength > 0 &&
+        !entry.responseHeadDone
+      ) {
+        const pending = entry.responseHeadBuf;
+        entry.responseHeadBuf = null;
+        entry.responseHeadDone = true;
+        writeToLocalSocket(entry, pending);
+      }
+      if (!entry.upgraded) {
+        entry.outboundStopped = true;
+        pauseSocket(entry.socket);
+      }
       if (!entry.socket.destroyed && entry.socket.writable !== false) {
         try {
           entry.socket.end();
@@ -1149,7 +1365,7 @@ function createTcpMultiplexer(wire, b4a, options) {
     whenOpen() {
       return openPromise;
     },
-    attachOutboundSocket(socket, initialBytes) {
+    attachOutboundSocket(socket, initialBytes, streamOptions) {
       socket.on("error", () => {});
       if (!opened || closed || streams.size >= maxConcurrentStreams) {
         abortSocket(socket);
@@ -1157,9 +1373,20 @@ function createTcpMultiplexer(wire, b4a, options) {
       }
       const streamId = nextStreamId;
       nextStreamId += 1;
+      const cookiePrefix =
+        streamOptions && typeof streamOptions.cookiePrefix === "string"
+          ? streamOptions.cookiePrefix
+          : null;
+      const isUpgrade = Boolean(streamOptions && streamOptions.isUpgrade);
       const entry = {
         streamId,
         socket,
+        cookiePrefix,
+        isUpgrade,
+        upgraded: false,
+        outboundStopped: false,
+        responseHeadDone: cookiePrefix === null,
+        responseHeadBuf: null,
         localEnded: false,
         remoteEnded: false,
         localFinished: false,
@@ -1170,7 +1397,7 @@ function createTcpMultiplexer(wire, b4a, options) {
       streams.set(streamId, entry);
 
       socket.on("data", (chunk) => {
-        if (entry.closed || closed) return;
+        if (entry.closed || entry.outboundStopped || closed) return;
         const bytes =
           typeof chunk === "string"
             ? Uint8Array.from(b4a.from(chunk, "utf8"))
@@ -1331,7 +1558,7 @@ function createWorkletEngine(options) {
     } catch (error) {
       if (!error || error.code !== "ENOENT") {
         throw new Error(
-          `Refusing to regenerate client P2P keypair after read error: ${sanitizeErrorMessage(error)}`,
+          "Refusing to regenerate client P2P keypair after read error",
         );
       }
     }
@@ -1426,6 +1653,8 @@ function createWorkletEngine(options) {
   const peerRelays = loadPeerRelays();
   let relayThroughKey = null;
   let dhtSuspended = false;
+  let desiredSuspended = false;
+  let suspendEpoch = 0;
   let engineDestroyed = false;
   let lifecycleChain = Promise.resolve();
   let nextDialId = 1;
@@ -1578,20 +1807,36 @@ function createWorkletEngine(options) {
   }
 
   function rejectLocalSocket(socket, statusCode, body) {
-    try {
-      const text = `${body}`;
-      const statusText =
-        statusCode === 403 ? "Forbidden" : "Service Unavailable";
-      socket.end(
-        `HTTP/1.1 ${statusCode} ${statusText}\r\nContent-Type: text/plain\r\nContent-Length: ${text.length}\r\nConnection: close\r\n\r\n${text}`,
-      );
-    } catch {
-      void 0;
+    if (!socket || socket.destroyed) return;
+    const text = `${body}`;
+    const statusText = statusCode === 403 ? "Forbidden" : "Service Unavailable";
+    const response = `HTTP/1.1 ${statusCode} ${statusText}\r\nContent-Type: text/plain\r\nContent-Length: ${b4a.byteLength(text, "utf8")}\r\nConnection: close\r\n\r\n${text}`;
+    const fallbackTimer = setTimeout(() => {
+      if (!socket.destroyed) {
+        try {
+          socket.destroy();
+        } catch {
+          void 0;
+        }
+      }
+    }, REJECT_CLOSE_TIMEOUT_MS);
+    if (typeof fallbackTimer.unref === "function") {
+      fallbackTimer.unref();
     }
+    const clearFallback = () => {
+      clearTimeout(fallbackTimer);
+    };
+    socket.once("close", clearFallback);
     try {
-      socket.destroy();
+      resumeSocket(socket);
+      socket.end(response);
     } catch {
-      void 0;
+      clearFallback();
+      try {
+        socket.destroy();
+      } catch {
+        void 0;
+      }
     }
   }
 
@@ -1670,13 +1915,13 @@ function createWorkletEngine(options) {
 
       const headBytes = headBuf.subarray(0, headEnd);
       const trailingBytes = headBuf.subarray(headEnd + 4);
-      const rewrittenHead = inspectAndRewriteHttpHead(
+      const rewritten = inspectAndRewriteHttpHead(
         b4a,
         headBytes,
         state.loopbackToken,
-        state.boundPort,
+        state.cookiePrefix,
       );
-      if (rewrittenHead === null) {
+      if (rewritten === null) {
         rejectLocalSocket(socket, 403, "Forbidden");
         return;
       }
@@ -1686,9 +1931,12 @@ function createWorkletEngine(options) {
       }
       const initialForwardBytes =
         trailingBytes.byteLength > 0
-          ? b4a.concat([rewrittenHead, trailingBytes])
-          : rewrittenHead;
-      state.tcpMux.attachOutboundSocket(socket, initialForwardBytes);
+          ? b4a.concat([rewritten.headBytes, trailingBytes])
+          : rewritten.headBytes;
+      state.tcpMux.attachOutboundSocket(socket, initialForwardBytes, {
+        cookiePrefix: state.cookiePrefix,
+        isUpgrade: rewritten.isUpgrade,
+      });
     };
 
     socket.on("data", onHeadData);
@@ -1774,11 +2022,12 @@ function createWorkletEngine(options) {
     }
   }
 
-  function scheduleTunnelReconnect(state, reason) {
+  function scheduleTunnelReconnect(state, reasonCode) {
     if (
       state.stopped ||
       engineDestroyed ||
       dhtSuspended ||
+      desiredSuspended ||
       !state.authenticatedOnce ||
       state.reconnectTimer !== null
     ) {
@@ -1793,12 +2042,19 @@ function createWorkletEngine(options) {
     emitEvent(EVT_TUNNEL_STATUS, state.tunnelId, {
       status: "reconnecting",
       ...(state.boundPort > 0 ? { port: state.boundPort } : {}),
-      ...(reason ? { reason } : {}),
+      ...(reasonCode ? { reason: publicErrorMessage(reasonCode) } : {}),
       clientPublicKey: clientKeypair.publicKeyB64Url,
     });
     state.reconnectTimer = setTimeout(() => {
       state.reconnectTimer = null;
-      if (state.stopped || engineDestroyed || dhtSuspended) return;
+      if (
+        state.stopped ||
+        engineDestroyed ||
+        dhtSuspended ||
+        desiredSuspended
+      ) {
+        return;
+      }
       void runLifecycle(() => dialTunnel(state));
     }, delayMs);
     if (typeof state.reconnectTimer.unref === "function") {
@@ -1807,16 +2063,9 @@ function createWorkletEngine(options) {
   }
 
   async function dialTunnel(state) {
-    if (state.stopped || engineDestroyed) return;
-    if (dhtSuspended) {
-      if (typeof dht.resume === "function") {
-        dhtSuspended = false;
-        await dht.resume();
-      } else {
-        dhtSuspended = false;
-      }
+    if (state.stopped || engineDestroyed || dhtSuspended || desiredSuspended) {
+      return;
     }
-    if (state.stopped || engineDestroyed) return;
 
     detachRemoteTransport(state);
     if (state.reconnectTimer !== null) {
@@ -1829,31 +2078,37 @@ function createWorkletEngine(options) {
     state.activeDialId = dialId;
 
     const isStale = () =>
-      state.stopped || engineDestroyed || state.activeDialId !== dialId;
+      state.stopped ||
+      engineDestroyed ||
+      dhtSuspended ||
+      desiredSuspended ||
+      state.activeDialId !== dialId;
 
-    const failOrReconnect = (code, message, allowReconnect) => {
+    const failOrReconnect = (code, allowReconnect) => {
       if (isStale()) return;
       detachRemoteTransport(state);
-      if (allowReconnect && state.authenticatedOnce && !dhtSuspended) {
-        scheduleTunnelReconnect(state, message);
+      if (
+        allowReconnect &&
+        state.authenticatedOnce &&
+        !dhtSuspended &&
+        !desiredSuspended
+      ) {
+        scheduleTunnelReconnect(state, code);
         return;
       }
+      const safeMessage = publicErrorMessage(code);
       emitEvent(EVT_TUNNEL_ERROR, state.tunnelId, {
         status: "error",
         code,
-        message: sanitizeErrorMessage(message),
+        message: safeMessage,
         fatal: true,
       });
-      stopTunnelState(state, sanitizeErrorMessage(message), true);
+      stopTunnelState(state, safeMessage, true);
     };
 
     state.connectTimer = setTimeout(() => {
       if (isStale() || (state.tcpMux && state.tcpMux.isOpened)) return;
-      failOrReconnect(
-        "timeout",
-        `Timed out opening P2P tunnel (${connectTimeoutMs}ms)`,
-        state.authenticatedOnce,
-      );
+      failOrReconnect("timeout", state.authenticatedOnce);
     }, connectTimeoutMs);
     if (typeof state.connectTimer.unref === "function") {
       state.connectTimer.unref();
@@ -1864,12 +2119,8 @@ function createWorkletEngine(options) {
       if (typeof dht.fullyBootstrapped === "function") {
         await dht.fullyBootstrapped();
       }
-    } catch (error) {
-      failOrReconnect(
-        "dht_error",
-        sanitizeErrorMessage(error),
-        state.authenticatedOnce,
-      );
+    } catch {
+      failOrReconnect("dht_error", state.authenticatedOnce);
       return;
     }
 
@@ -1892,34 +2143,22 @@ function createWorkletEngine(options) {
 
     const conn = dht.connect(state.serverKeyBytes, connectOpts);
     state.conn = conn;
-    conn.on("error", (err) => {
+    conn.on("error", () => {
       if (isStale()) return;
-      failOrReconnect(
-        "stream_error",
-        sanitizeErrorMessage(err || "HyperDHT stream error"),
-        state.authenticatedOnce,
-      );
+      failOrReconnect("stream_error", state.authenticatedOnce);
     });
     conn.on("close", () => {
       if (isStale()) return;
-      if (dhtSuspended) {
+      if (dhtSuspended || desiredSuspended) {
         detachRemoteTransport(state);
         return;
       }
-      failOrReconnect(
-        "connection_closed",
-        "P2P connection closed",
-        state.authenticatedOnce,
-      );
+      failOrReconnect("connection_closed", state.authenticatedOnce);
     });
 
-    const mux = wire.createIsolatedProtomux(conn, (err) => {
+    const mux = wire.createIsolatedProtomux(conn, () => {
       if (isStale()) return;
-      failOrReconnect(
-        "wire_fault",
-        sanitizeErrorMessage(err),
-        state.authenticatedOnce,
-      );
+      failOrReconnect("wire_fault", state.authenticatedOnce);
     });
 
     const authStringCodec = wire.createBoundedStringCodec(MAX_CTRL_JSON_BYTES);
@@ -1947,46 +2186,30 @@ function createWorkletEngine(options) {
         };
         try {
           authRequestMsg.send(JSON.stringify(payload));
-        } catch (error) {
-          failOrReconnect(
-            "auth_send_failed",
-            sanitizeErrorMessage(error),
-            state.authenticatedOnce,
-          );
+        } catch {
+          failOrReconnect("auth_send_failed", state.authenticatedOnce);
         }
       },
       onclose: () => {
         if (isStale()) return;
-        if (dhtSuspended) {
+        if (dhtSuspended || desiredSuspended) {
           detachRemoteTransport(state);
           return;
         }
-        failOrReconnect(
-          "ctrl_closed",
-          "Control channel closed",
-          state.authenticatedOnce,
-        );
+        failOrReconnect("ctrl_closed", state.authenticatedOnce);
       },
       ondestroy: () => {
         if (isStale()) return;
-        if (dhtSuspended) {
+        if (dhtSuspended || desiredSuspended) {
           detachRemoteTransport(state);
           return;
         }
-        failOrReconnect(
-          "ctrl_destroyed",
-          "Control channel destroyed",
-          state.authenticatedOnce,
-        );
+        failOrReconnect("ctrl_destroyed", state.authenticatedOnce);
       },
     });
 
     if (!ctrlChannel) {
-      failOrReconnect(
-        "ctrl_unavailable",
-        `Failed to open ${CTRL_PROTOCOL}`,
-        false,
-      );
+      failOrReconnect("ctrl_unavailable", false);
       return;
     }
     state.ctrlChannel = ctrlChannel;
@@ -2002,23 +2225,16 @@ function createWorkletEngine(options) {
         authSettled = true;
         const response = parseAuthResponse(raw);
         if (!response) {
-          failOrReconnect(
-            "invalid_auth_response",
-            "Invalid auth response from peer",
-            false,
-          );
+          failOrReconnect("invalid_auth_response", false);
           return;
         }
         if (!response.ok || !response.deviceId) {
-          failOrReconnect(
-            response.code || "auth_failed",
-            response.error || "Peer authentication rejected",
-            false,
-          );
+          failOrReconnect(normalizePeerAuthErrorCode(response.code), false);
           return;
         }
 
         state.authenticatedOnce = true;
+        state.pendingStart = false;
         state.pairingSecret = undefined;
         state.deviceId = response.deviceId;
         state.reconnectAttempts = 0;
@@ -2030,23 +2246,15 @@ function createWorkletEngine(options) {
             stream: conn,
             onClose: () => {
               if (isStale()) return;
-              if (dhtSuspended) {
+              if (dhtSuspended || desiredSuspended) {
                 detachRemoteTransport(state);
                 return;
               }
-              failOrReconnect(
-                "tcp_mux_closed",
-                "TCP multiplexer closed",
-                state.authenticatedOnce,
-              );
+              failOrReconnect("tcp_mux_closed", state.authenticatedOnce);
             },
           });
-        } catch (error) {
-          failOrReconnect(
-            "tcp_mux_error",
-            sanitizeErrorMessage(error),
-            state.authenticatedOnce,
-          );
+        } catch {
+          failOrReconnect("tcp_mux_error", state.authenticatedOnce);
           return;
         }
 
@@ -2090,13 +2298,9 @@ function createWorkletEngine(options) {
               loopbackToken: state.loopbackToken,
             });
           })
-          .catch((error) => {
+          .catch(() => {
             if (!isStale()) {
-              failOrReconnect(
-                "loopback_bind_failed",
-                sanitizeErrorMessage(error),
-                false,
-              );
+              failOrReconnect("loopback_bind_failed", false);
             }
           });
       },
@@ -2112,11 +2316,7 @@ function createWorkletEngine(options) {
         try {
           pongMsg.send(payload);
         } catch {
-          failOrReconnect(
-            "pong_send_failed",
-            "Failed to send pong",
-            state.authenticatedOnce,
-          );
+          failOrReconnect("pong_send_failed", state.authenticatedOnce);
         }
       },
     });
@@ -2145,7 +2345,7 @@ function createWorkletEngine(options) {
       emitEvent(EVT_TUNNEL_ERROR, tunnelId, {
         status: "error",
         code: "invalid_payload",
-        message: "Invalid tunnel start JSON payload",
+        message: publicErrorMessage("invalid_payload"),
         fatal: true,
       });
       return;
@@ -2154,11 +2354,11 @@ function createWorkletEngine(options) {
     let serverKeyBytes;
     try {
       serverKeyBytes = decodeBase64Url32(b4a, params.serverPublicKey);
-    } catch (error) {
+    } catch {
       emitEvent(EVT_TUNNEL_ERROR, tunnelId, {
         status: "error",
         code: "invalid_server_key",
-        message: sanitizeErrorMessage(error),
+        message: publicErrorMessage("invalid_server_key"),
         fatal: true,
       });
       return;
@@ -2184,14 +2384,16 @@ function createWorkletEngine(options) {
 
     const existing = tunnels.get(tunnelId);
     if (existing) {
-      stopTunnelState(existing, "replaced", false);
+      stopTunnelState(existing, publicErrorMessage("replaced"), false);
     }
 
+    const peerHex = b4a.toString(serverKeyBytes, "hex").toLowerCase();
     const state = {
       tunnelId,
       serverPublicKey: params.serverPublicKey,
       serverKeyBytes,
-      peerHex: b4a.toString(serverKeyBytes, "hex"),
+      peerHex,
+      cookiePrefix: peerCookiePrefixFromHex(peerHex),
       requestedPort,
       boundPort: 0,
       deviceName,
@@ -2207,6 +2409,7 @@ function createWorkletEngine(options) {
       reconnectTimer: null,
       reconnectAttempts: 0,
       authenticatedOnce: false,
+      pendingStart: true,
       stopped: false,
       activeDialId: 0,
     };
@@ -2217,12 +2420,35 @@ function createWorkletEngine(options) {
       clientPublicKey: clientKeypair.publicKeyB64Url,
     });
 
-    void runLifecycle(() => dialTunnel(state));
+    const startEpoch = suspendEpoch;
+    void runLifecycle(async () => {
+      if (state.stopped || engineDestroyed) return;
+      if (desiredSuspended || suspendEpoch !== startEpoch) {
+        return;
+      }
+      if (dhtSuspended) {
+        dhtSuspended = false;
+        if (typeof dht.resume === "function") {
+          await dht.resume();
+        }
+      }
+      if (
+        state.stopped ||
+        engineDestroyed ||
+        desiredSuspended ||
+        dhtSuspended ||
+        suspendEpoch !== startEpoch
+      ) {
+        return;
+      }
+      await dialTunnel(state);
+    });
   }
 
   function reconnectActiveTunnels() {
+    if (desiredSuspended || dhtSuspended || engineDestroyed) return;
     for (const state of Array.from(tunnels.values())) {
-      if (!state.stopped && state.authenticatedOnce) {
+      if (!state.stopped && (state.authenticatedOnce || state.pendingStart)) {
         state.reconnectAttempts = 0;
         void dialTunnel(state);
       }
@@ -2245,7 +2471,13 @@ function createWorkletEngine(options) {
       return;
     }
     if (op === OP_SUSPEND) {
+      suspendEpoch += 1;
+      desiredSuspended = true;
+      for (const state of Array.from(tunnels.values())) {
+        clearTunnelTimers(state);
+      }
       void runLifecycle(async () => {
+        if (!desiredSuspended || engineDestroyed) return;
         saveDhtNodes();
         if (!dhtSuspended) {
           dhtSuspended = true;
@@ -2268,7 +2500,9 @@ function createWorkletEngine(options) {
       return;
     }
     if (op === OP_RESUME) {
+      desiredSuspended = false;
       void runLifecycle(async () => {
+        if (desiredSuspended || engineDestroyed) return;
         if (dhtSuspended) {
           dhtSuspended = false;
           if (typeof dht.resume === "function") {
@@ -2286,7 +2520,7 @@ function createWorkletEngine(options) {
           for (const state of Array.from(tunnels.values())) {
             if (
               !state.stopped &&
-              state.authenticatedOnce &&
+              (state.authenticatedOnce || state.pendingStart) &&
               (!state.tcpMux || !state.tcpMux.isOpened)
             ) {
               state.reconnectAttempts = 0;
@@ -2299,7 +2533,15 @@ function createWorkletEngine(options) {
     }
     if (op === OP_NETWORK_CHANGED) {
       void runLifecycle(async () => {
+        if (engineDestroyed) return;
         saveDhtNodes();
+        if (desiredSuspended || dhtSuspended) {
+          for (const state of Array.from(tunnels.values())) {
+            clearTunnelTimers(state);
+            detachRemoteTransport(state);
+          }
+          return;
+        }
         for (const state of Array.from(tunnels.values())) {
           clearTunnelTimers(state);
           detachRemoteTransport(state);
@@ -2307,7 +2549,7 @@ function createWorkletEngine(options) {
             emitEvent(EVT_TUNNEL_STATUS, state.tunnelId, {
               status: "reconnecting",
               ...(state.boundPort > 0 ? { port: state.boundPort } : {}),
-              reason: "network_changed",
+              reason: publicErrorMessage("network_changed"),
               clientPublicKey: clientKeypair.publicKeyB64Url,
             });
           }
@@ -2320,6 +2562,7 @@ function createWorkletEngine(options) {
             dhtSuspended = true;
             await dht.suspend();
           }
+          if (desiredSuspended || engineDestroyed) return;
           dhtSuspended = false;
           await dht.resume();
         } else {
@@ -2343,7 +2586,7 @@ function createWorkletEngine(options) {
     if (op === OP_STOP_TUNNEL) {
       const existing = tunnels.get(tunnelId);
       if (existing) {
-        stopTunnelState(existing, "stopped", true);
+        stopTunnelState(existing, publicErrorMessage("stopped"), true);
       }
     }
   }
@@ -2392,11 +2635,13 @@ module.exports = {
   LOOPBACK_TOKEN_HEADER,
   LOOPBACK_TOKEN_COOKIE,
   LOOPBACK_TOKEN_QUERY,
-  sanitizeErrorMessage,
+  publicErrorMessage,
+  peerCookiePrefixFromHex,
   encodeIpcFrame,
   createIpcFrameDecoder,
   createTcpMultiplexer,
   createWirePrimitives,
   inspectAndRewriteHttpHead,
+  rewriteHttpResponseHead,
   createWorkletEngine,
 };

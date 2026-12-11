@@ -169,11 +169,8 @@ class BbHolepunchP2pModule : Module() {
         for (frame in queue) {
           channel.write(frame)
         }
-      } catch (error: Throwable) {
-        handleWorkletTerminated(
-          channel,
-          "P2P worklet IPC write failed: ${error.message ?: error.javaClass.simpleName}"
-        )
+      } catch (_: Throwable) {
+        handleWorkletTerminated(channel, "worklet_ipc_write_failed")
       }
     }
     newScope.launch {
@@ -265,12 +262,12 @@ class BbHolepunchP2pModule : Module() {
     var acc = ByteArray(16 * 1024)
     var readPos = 0
     var writePos = 0
-    var failureReason: String? = null
+    var failureCode: String? = null
     try {
       channel.data.collect { chunk ->
         val needed = writePos - readPos + chunk.size
         if (needed > MAX_IPC_BUFFER_BYTES) {
-          throw IllegalStateException("P2P worklet IPC read buffer exceeded limit")
+          throw IllegalStateException("IPC read buffer exceeded limit")
         }
         if (needed > acc.size) {
           var nextCap = acc.size * 2
@@ -299,7 +296,7 @@ class BbHolepunchP2pModule : Module() {
           val tunnelId = view.getInt()
           val payloadLen = view.getInt()
           if (payloadLen < 0 || payloadLen > MAX_IPC_PAYLOAD_BYTES) {
-            throw IllegalStateException("P2P worklet emitted invalid IPC payload size $payloadLen")
+            throw IllegalStateException("Invalid IPC payload size")
           }
           if (writePos - readPos < IPC_HEADER_BYTES + payloadLen) {
             break
@@ -314,12 +311,12 @@ class BbHolepunchP2pModule : Module() {
           writePos = 0
         }
       }
-      failureReason = "P2P worklet IPC closed unexpectedly"
-    } catch (error: Throwable) {
-      failureReason = "P2P worklet IPC read failed: ${error.message ?: error.javaClass.simpleName}"
+      failureCode = "worklet_ipc_closed"
+    } catch (_: Throwable) {
+      failureCode = "worklet_ipc_read_failed"
     } finally {
-      if (failureReason != null) {
-        handleWorkletTerminated(channel, failureReason)
+      if (failureCode != null) {
+        handleWorkletTerminated(channel, failureCode)
       }
     }
   }
@@ -331,11 +328,22 @@ class BbHolepunchP2pModule : Module() {
     }.getOrNull()
   }
 
+  private fun sanitizePublicErrorCode(raw: String?, fallback: String): String {
+    if (raw != null && PUBLIC_ERROR_MESSAGES.containsKey(raw)) {
+      return raw
+    }
+    return fallback
+  }
+
+  private fun publicMessageForCode(code: String): String {
+    return PUBLIC_ERROR_MESSAGES[code] ?: DEFAULT_TUNNEL_ERROR_MESSAGE
+  }
+
   private fun dispatchEvent(channel: Ipc, op: Byte, tunnelId: Int, payload: ByteArray) {
     val json = parseJsonObject(payload)
     if (op == EVT_WORKLET_FATAL) {
-      val code = json?.optString("code", "worklet_fatal") ?: "worklet_fatal"
-      val message = json?.optString("message", "P2P worklet fatal error") ?: "P2P worklet fatal error"
+      val code = sanitizePublicErrorCode(json?.optString("code", ""), "worklet_fatal")
+      val message = publicMessageForCode(code)
       val shouldEmit = synchronized(lock) {
         if (ipc === channel) {
           stopWorkletLocked()
@@ -378,19 +386,30 @@ class BbHolepunchP2pModule : Module() {
         if (json != null) {
           if (json.has("port")) put("port", json.optInt("port", 0))
           if (json.has("clientPublicKey")) put("clientPublicKey", json.optString("clientPublicKey", ""))
-          if (json.has("reason")) put("reason", json.optString("reason", ""))
-          if (json.has("code")) put("code", json.optString("code", ""))
+          if (json.has("code")) {
+            val safeCode = sanitizePublicErrorCode(json.optString("code", ""), "tunnel_error")
+            put("code", safeCode)
+            put("reason", publicMessageForCode(safeCode))
+          } else if (json.has("reason")) {
+            val safeReason = PUBLIC_ERROR_MESSAGES.values.firstOrNull { it == json.optString("reason", "") }
+            if (safeReason != null) {
+              put("reason", safeReason)
+            }
+          }
         }
       }
-      EVT_TUNNEL_ERROR -> mutableMapOf<String, Any?>(
-        "type" to "error",
-        "tunnelId" to tunnelId,
-        "status" to "error",
-        "message" to (json?.optString("message", "P2P tunnel error") ?: "P2P tunnel error")
-      ).apply {
-        if (json != null) {
-          if (json.has("code")) put("code", json.optString("code", ""))
-          if (json.has("fatal")) put("fatal", json.optBoolean("fatal", false))
+      EVT_TUNNEL_ERROR -> {
+        val code = sanitizePublicErrorCode(json?.optString("code", ""), "tunnel_error")
+        mutableMapOf<String, Any?>(
+          "type" to "error",
+          "tunnelId" to tunnelId,
+          "status" to "error",
+          "code" to code,
+          "message" to publicMessageForCode(code)
+        ).apply {
+          if (json != null && json.has("fatal")) {
+            put("fatal", json.optBoolean("fatal", false))
+          }
         }
       }
       EVT_WORKLET_READY -> mutableMapOf<String, Any?>(
@@ -404,7 +423,8 @@ class BbHolepunchP2pModule : Module() {
     sendEvent("onTunnelEvent", event)
   }
 
-  private fun handleWorkletTerminated(channel: Ipc, reason: String) {
+  private fun handleWorkletTerminated(channel: Ipc, code: String) {
+    val safeCode = sanitizePublicErrorCode(code, "worklet_terminated")
     val shouldEmit = synchronized(lock) {
       if (ipc === channel) {
         stopWorkletLocked()
@@ -420,8 +440,8 @@ class BbHolepunchP2pModule : Module() {
           "type" to "error",
           "tunnelId" to 0,
           "status" to "error",
-          "code" to "worklet_terminated",
-          "message" to reason,
+          "code" to safeCode,
+          "message" to publicMessageForCode(safeCode),
           "fatal" to true
         )
       )
@@ -493,5 +513,47 @@ class BbHolepunchP2pModule : Module() {
     const val EVT_TUNNEL_ERROR: Byte = 0x13
     const val EVT_WORKLET_READY: Byte = 0x14
     const val EVT_WORKLET_FATAL: Byte = 0x15
+
+    const val DEFAULT_TUNNEL_ERROR_MESSAGE = "P2P tunnel error."
+
+    val PUBLIC_ERROR_MESSAGES: Map<String, String> = mapOf(
+      "worklet_uncaught_exception" to "P2P worklet encountered an unexpected error.",
+      "worklet_unhandled_rejection" to "P2P worklet encountered an unhandled error.",
+      "worklet_startup_failed" to "P2P worklet failed to start.",
+      "worklet_fatal" to "P2P worklet terminated unexpectedly.",
+      "worklet_terminated" to "P2P worklet terminated unexpectedly.",
+      "worklet_ipc_write_failed" to "P2P worklet IPC write failed.",
+      "worklet_ipc_read_failed" to "P2P worklet IPC read failed.",
+      "worklet_ipc_closed" to "P2P worklet IPC closed unexpectedly.",
+      "ipc_backpressure_overflow" to "P2P worklet IPC write queue overflowed.",
+      "invalid_payload" to "Invalid P2P tunnel request.",
+      "invalid_server_key" to "Invalid P2P server key.",
+      "timeout" to "Timed out opening P2P tunnel.",
+      "dht_error" to "P2P network initialization failed.",
+      "stream_error" to "P2P peer connection failed.",
+      "connection_closed" to "P2P connection closed.",
+      "wire_fault" to "P2P protocol error.",
+      "auth_send_failed" to "Failed to send P2P authentication request.",
+      "ctrl_closed" to "P2P control channel closed.",
+      "ctrl_destroyed" to "P2P control channel closed.",
+      "ctrl_unavailable" to "P2P control channel unavailable.",
+      "invalid_auth_response" to "Invalid authentication response from peer.",
+      "invalid_token" to "P2P pairing code is invalid or expired.",
+      "unauthorized" to "This device is not authorized by the P2P host.",
+      "pairing_disabled" to "P2P pairing is not currently active on the host.",
+      "rate_limited" to "Too many P2P pairing attempts; try again later.",
+      "device_revoked" to "This device has been revoked by the P2P host.",
+      "protocol_mismatch" to "Incompatible P2P protocol version.",
+      "auth_failed" to "Peer authentication rejected.",
+      "tcp_mux_closed" to "P2P tunnel stream closed.",
+      "tcp_mux_error" to "P2P tunnel stream error.",
+      "loopback_bind_failed" to "Failed to start local P2P loopback listener.",
+      "pong_send_failed" to "P2P keepalive failed.",
+      "network_changed" to "Network changed.",
+      "replaced" to "Tunnel replaced.",
+      "stopped" to "Tunnel stopped.",
+      "engine_destroyed" to "P2P worklet stopped.",
+      "tunnel_error" to DEFAULT_TUNNEL_ERROR_MESSAGE
+    )
   }
 }

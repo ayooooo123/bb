@@ -339,4 +339,115 @@ describe("MobileP2PTunnelController", () => {
     ).rejects.toThrow(/unavailable/u);
     controller.dispose();
   });
+
+  it("strips X-BB-P2P-Token on cross-origin or cross-port redirects and skips https loopback", async () => {
+    const calls: Array<{ url: string; token: string | null }> = [];
+    const baseFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const token = new Headers(init?.headers).get(P2P_LOOPBACK_TOKEN_HEADER);
+      calls.push({ url, token });
+      if (url === "http://127.0.0.1:50100/same-origin") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "/final" },
+        });
+      }
+      if (url === "http://127.0.0.1:50100/cross-origin") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://external.example/leak" },
+        });
+      }
+      if (url === "http://127.0.0.1:50100/cross-port") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "http://127.0.0.1:50200/other" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    };
+
+    const wrapped = withP2PLoopbackFetchHeader(baseFetch, (url) =>
+      url.startsWith("http://127.0.0.1:50100/") ? "secret_loopback_tok" : null,
+    );
+
+    await wrapped("http://127.0.0.1:50100/same-origin");
+    await wrapped("http://127.0.0.1:50100/cross-origin");
+    await wrapped("http://127.0.0.1:50100/cross-port");
+    await wrapped("https://127.0.0.1:50100/tls");
+
+    expect(calls).toEqual([
+      {
+        url: "http://127.0.0.1:50100/same-origin",
+        token: "secret_loopback_tok",
+      },
+      { url: "http://127.0.0.1:50100/final", token: "secret_loopback_tok" },
+      {
+        url: "http://127.0.0.1:50100/cross-origin",
+        token: "secret_loopback_tok",
+      },
+      { url: "https://external.example/leak", token: null },
+      {
+        url: "http://127.0.0.1:50100/cross-port",
+        token: "secret_loopback_tok",
+      },
+      { url: "http://127.0.0.1:50200/other", token: null },
+      { url: "https://127.0.0.1:50100/tls", token: null },
+    ]);
+  });
+
+  it("enforces exact tunnelId ownership in stopTunnelById and notifies onTunnelClosed subscribers", async () => {
+    const fake = createFakeBridge(true);
+    const controller = createMobileP2PTunnelController({
+      bridge: fake.bridge,
+    });
+    const notifications: Array<{
+      peer: string;
+      tunnelId: number;
+      fatal?: boolean;
+    }> = [];
+    const unsubscribe = controller.onTunnelClosed((evt) => {
+      notifications.push({
+        peer: evt.serverPublicKey,
+        tunnelId: evt.tunnelId,
+        ...(evt.fatal === undefined ? {} : { fatal: evt.fatal }),
+      });
+    });
+
+    const first = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+    });
+    expect(first.tunnelId).toBe(1);
+
+    const second = await controller.ensureTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      pairingSecret: "fresh_secret_1234567890",
+    });
+    expect(second.tunnelId).toBe(2);
+
+    controller.stopTunnelById(SAMPLE_SERVER_KEY, first.tunnelId);
+    expect(controller.getActiveTunnel(SAMPLE_SERVER_KEY)?.tunnelId).toBe(2);
+    expect(fake.stoppedTunnelIds).toEqual([1]);
+
+    fake.emitEvent({
+      type: "error",
+      tunnelId: 0,
+      status: "error",
+      code: "worklet_ipc_closed",
+      message: "P2P worklet IPC closed unexpectedly.",
+      fatal: true,
+    });
+    expect(controller.getActiveTunnel(SAMPLE_SERVER_KEY)).toBeNull();
+    expect(notifications).toEqual([
+      { peer: SAMPLE_SERVER_KEY, tunnelId: 2, fatal: true },
+    ]);
+
+    unsubscribe();
+    controller.dispose();
+  });
 });

@@ -54,10 +54,11 @@ function cookieExpiry(at: number): string {
 export function deviceBrowserCookieSpec(
   session: DeviceBrowserSession,
   serverUrl: string,
+  cookieNamePrefix = "",
 ): SessionCookieSpec {
   const url = new URL(serverUrl);
   return {
-    name: session.cookieName,
+    name: `${cookieNamePrefix}${session.cookieName}`,
     value: session.token,
     domain: url.hostname,
     path: "/",
@@ -92,11 +93,12 @@ export async function installDeviceBrowserCookie(
   cookieStore: CookieStoreLike,
   serverUrl: string,
   session: DeviceBrowserSession,
+  cookieNamePrefix = "",
 ): Promise<void> {
   await installCookieSpec(
     cookieStore,
     serverUrl,
-    deviceBrowserCookieSpec(session, serverUrl),
+    deviceBrowserCookieSpec(session, serverUrl, cookieNamePrefix),
   );
 }
 
@@ -124,5 +126,22 @@ export async function installLoopbackAdmissionCookie(
     secure: url.protocol === "https:",
     httpOnly: true,
     expires: cookieExpiry(Date.now() + 24 * 60 * 60_000),
+  });
+}
+
+export async function clearLoopbackAdmissionCookie(
+  cookieStore: CookieStoreLike,
+  serverUrl: string,
+  cookieName: string,
+): Promise<void> {
+  const url = new URL(serverUrl);
+  await installCookieSpec(cookieStore, serverUrl, {
+    name: cookieName,
+    value: "",
+    domain: url.hostname,
+    path: "/",
+    secure: url.protocol === "https:",
+    httpOnly: true,
+    expires: "1970-01-01T00:00:00.000+00:00",
   });
 }

@@ -103,7 +103,14 @@ export function ProfileWebViewScreen() {
   const requestedPath = firstParam(params.path);
 
   const hasMatchingConnection =
-    activeProfile !== null && connection?.profile.id === activeProfile.id;
+    activeProfile !== null &&
+    connection?.profile.id === activeProfile.id &&
+    connection.profile.mode === activeProfile.mode &&
+    (activeProfile.mode !== "direct" ||
+      activeProfile.p2p === undefined ||
+      (connection.profile.mode === "direct" &&
+        connection.profile.p2p?.serverPublicKey ===
+          activeProfile.p2p.serverPublicKey));
   const profile = hasMatchingConnection ? connection.profile : activeProfile;
   const awaitingP2PTunnel =
     activeProfile?.mode === "direct" &&
@@ -358,9 +365,12 @@ export function ProfileWebViewScreen() {
   }, [profile, safeArea, sourceUrl, voiceServerUrl]);
 
   const retry = useCallback(() => {
+    if (session.status === "error") {
+      void getActiveProfileConnector().renewBrowserSession();
+    }
     setLoad({ kind: "loading" });
     setReloadKey((value) => value + 1);
-  }, []);
+  }, [session.status]);
 
   const screen = resolveShellScreenState({
     storeReady: status === "ready",

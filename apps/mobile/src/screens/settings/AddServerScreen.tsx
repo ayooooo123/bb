@@ -11,10 +11,10 @@ import {
 } from "@/lib/profiles";
 import type { DirectServerP2P } from "@/lib/profiles/profile";
 import {
+  createP2POnboardingSession,
   decodeP2PPairingUri,
-  deterministicP2PLocalPort,
   isP2PPairingUri,
-  withP2PLoopbackFetchHeader,
+  type P2POnboardingSession,
   type P2PPairingUriPayload,
 } from "@/lib/p2p";
 import { getMobileP2PTunnelController } from "@/lib/p2p/instance";
@@ -76,12 +76,18 @@ export function AddServerScreen() {
   const [pendingP2P, setPendingP2P] = useState<DirectServerP2P | null>(
     repair?.p2p ?? null,
   );
-  const [redeemedP2P, setRedeemedP2P] = useState<{
-    serverPublicKey: string;
-    localPort: number;
-    localBaseUrl: string;
-    loopbackToken: string;
-  } | null>(null);
+  const p2pOnboardingRef = useRef<P2POnboardingSession | null>(null);
+  if (p2pOnboardingRef.current === null) {
+    const deviceName = describeThisDevice();
+    p2pOnboardingRef.current = createP2POnboardingSession({
+      controller: getMobileP2PTunnelController(),
+      crypto: nativeDeviceCrypto,
+      baseFetch: (input, init) => fetch(input, init),
+      wrapMobileFetch: (fetchImpl) => createMobileFetch(fetchImpl),
+      deviceName,
+      deviceLabel: `bb mobile on ${deviceName}`,
+    });
+  }
   const [submit, setSubmit] = useState<SubmitState>(
     repair === null
       ? { phase: "idle" }
@@ -171,7 +177,9 @@ export function AddServerScreen() {
         toast.success(`Added ${profile.label}`);
       }
       setUrl("");
-      setRedeemedP2P(null);
+      if (p2p !== null) {
+        p2pOnboardingRef.current?.clearPeer(p2p.serverPublicKey);
+      }
       router.dismissTo("/");
       if (params.next?.startsWith("/")) router.push(rawPathHref(params.next));
     } catch (error) {
@@ -212,50 +220,18 @@ export function AddServerScreen() {
     setScanningP2P(false);
     setSubmit({ phase: "probing" });
     try {
-      const alreadyRedeemed =
-        redeemedP2P !== null &&
-        redeemedP2P.serverPublicKey === payload.serverPublicKeyB64Url;
-      const tunnel = await controller.ensureTunnel({
-        serverPublicKey: payload.serverPublicKeyB64Url,
-        ...(alreadyRedeemed ? {} : { pairingSecret: payload.pairingSecret }),
-        localPort: alreadyRedeemed
-          ? redeemedP2P.localPort
-          : deterministicP2PLocalPort(payload.serverPublicKeyB64Url),
-        deviceName: describeThisDevice(),
-      });
-      const p2pMeta: DirectServerP2P = {
-        serverPublicKey: payload.serverPublicKeyB64Url,
-        localPort: tunnel.localPort,
-      };
-      setPendingP2P(p2pMeta);
-      setRedeemedP2P({
-        serverPublicKey: payload.serverPublicKeyB64Url,
-        localPort: tunnel.localPort,
-        localBaseUrl: tunnel.localBaseUrl,
-        loopbackToken: tunnel.loopbackToken,
-      });
-      const tunnelFetch = withP2PLoopbackFetchHeader(
-        (input, init) => fetch(input, init),
-        () => tunnel.loopbackToken,
+      const result = await p2pOnboardingRef.current!.connectUri(
+        payload,
+        (stage, serverUrl) => {
+          if (stage === "pairing" && serverUrl !== undefined) {
+            setSubmit({ phase: "pairing", serverUrl });
+          } else {
+            setSubmit({ phase: "probing" });
+          }
+        },
       );
-      if (payload.accessCode !== undefined) {
-        setSubmit({ phase: "pairing", serverUrl: tunnel.localBaseUrl });
-        await settle(
-          await pairDirectServer({
-            serverUrl: tunnel.localBaseUrl,
-            code: payload.accessCode,
-            label: `bb mobile on ${describeThisDevice()}`,
-            crypto: nativeDeviceCrypto,
-            fetchImpl: createMobileFetch(tunnelFetch),
-          }),
-          p2pMeta,
-        );
-        return;
-      }
-      await settle(
-        await checkDirectServer(tunnel.localBaseUrl, tunnelFetch),
-        p2pMeta,
-      );
+      setPendingP2P(result.p2p);
+      await settle(result.check, result.p2p);
     } catch (error) {
       setSubmit({ phase: "failed", message: describeError(error) });
     }
@@ -271,63 +247,60 @@ export function AddServerScreen() {
       await connectP2P(p2pValidation.payload);
       return;
     }
+    if (
+      pendingP2P !== null &&
+      p2pOnboardingRef.current?.getRetained(pendingP2P.serverPublicKey)
+        ?.redeemedDevice !== null &&
+      p2pOnboardingRef.current?.getRetained(pendingP2P.serverPublicKey)
+        ?.redeemedDevice !== undefined
+    ) {
+      setSubmit({ phase: "probing" });
+      try {
+        const result = await p2pOnboardingRef.current.redeemCode(
+          pendingP2P,
+          code,
+        );
+        setPendingP2P(result.p2p);
+        await settle(result.check, result.p2p);
+      } catch (error) {
+        setSubmit({ phase: "failed", message: describeError(error) });
+      }
+      return;
+    }
     if (!validation.ok) {
       setSubmit({ phase: "failed", message: validation.message });
       return;
     }
     setPendingP2P(null);
-    setRedeemedP2P(null);
     setSubmit({ phase: "probing" });
     await settle(await checkDirectServer(validation.serverUrl, fetch), null);
   };
 
   const onPair = async () => {
     if (submit.phase !== "needs-code") return;
-    let targetServerUrl = submit.serverUrl;
-    let activeP2P = pendingP2P;
-    let pairFetchImpl = pairingFetch;
-    setSubmit({ phase: "pairing", serverUrl: targetServerUrl });
-    if (activeP2P !== null) {
+    setSubmit({ phase: "pairing", serverUrl: submit.serverUrl });
+    if (pendingP2P !== null) {
       try {
-        const tunnel = await getMobileP2PTunnelController().ensureTunnel({
-          serverPublicKey: activeP2P.serverPublicKey,
-          ...(activeP2P.localPort === undefined
-            ? {}
-            : { localPort: activeP2P.localPort }),
-          deviceName: describeThisDevice(),
-        });
-        targetServerUrl = tunnel.localBaseUrl;
-        activeP2P = {
-          serverPublicKey: activeP2P.serverPublicKey,
-          localPort: tunnel.localPort,
-        };
-        setPendingP2P(activeP2P);
-        setRedeemedP2P({
-          serverPublicKey: activeP2P.serverPublicKey,
-          localPort: tunnel.localPort,
-          localBaseUrl: tunnel.localBaseUrl,
-          loopbackToken: tunnel.loopbackToken,
-        });
-        pairFetchImpl = createMobileFetch(
-          withP2PLoopbackFetchHeader(
-            (input, init) => fetch(input, init),
-            () => tunnel.loopbackToken,
-          ),
+        const result = await p2pOnboardingRef.current!.redeemCode(
+          pendingP2P,
+          code,
         );
+        setPendingP2P(result.p2p);
+        await settle(result.check, result.p2p);
       } catch (error) {
         setSubmit({ phase: "failed", message: describeError(error) });
-        return;
       }
+      return;
     }
     await settle(
       await pairDirectServer({
-        serverUrl: targetServerUrl,
+        serverUrl: submit.serverUrl,
         code,
         label: `bb mobile on ${describeThisDevice()}`,
         crypto: nativeDeviceCrypto,
-        fetchImpl: pairFetchImpl,
+        fetchImpl: pairingFetch,
       }),
-      activeP2P,
+      null,
     );
   };
 

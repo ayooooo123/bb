@@ -14,6 +14,7 @@ export {
   P2P_LOCAL_PORT_MIN,
   P2P_LOOPBACK_HOST,
   p2pLoopbackUrl,
+  p2pPeerCookiePrefix,
 } from "./deterministic-port";
 export {
   decodeP2PPairingUri,
@@ -29,6 +30,14 @@ export {
   type P2PPairingUriPayload,
 } from "./pairing-uri";
 export {
+  createP2POnboardingSession,
+  type P2POnboardingDeps,
+  type P2POnboardingSession,
+  type P2POnboardingStepResult,
+  type P2POnboardingTunnelClient,
+  type RetainedP2PPeerOnboarding,
+} from "./p2p-onboarding";
+export {
   appendP2PLoopbackTokenToSocketUrl,
   BACKGROUND_SUSPEND_GRACE_MS,
   createMobileP2PTunnelController,
@@ -37,4 +46,5 @@ export {
   type ActiveP2PTunnel,
   type EnsureP2PTunnelOptions,
   type MobileP2PTunnelControllerDeps,
+  type P2PTunnelClosedEvent,
 } from "./tunnel-controller";

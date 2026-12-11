@@ -1,3 +1,5 @@
+import { decodeP2PPublicKeyBase64Url } from "./pairing-uri";
+
 export const P2P_LOOPBACK_HOST = "127.0.0.1" as const;
 export const P2P_LOCAL_PORT_MIN = 49_152;
 export const P2P_LOCAL_PORT_MAX = 64_999;
@@ -26,4 +28,13 @@ export function p2pLoopbackUrl(port: number): string {
     throw new Error(`Invalid loopback port: ${port}`);
   }
   return `http://${P2P_LOOPBACK_HOST}:${port}`;
+}
+
+export function p2pPeerCookiePrefix(serverPublicKey: string): string {
+  const keyBytes = decodeP2PPublicKeyBase64Url(serverPublicKey);
+  let hex = "";
+  for (let i = 0; i < 8; i += 1) {
+    hex += keyBytes[i]!.toString(16).padStart(2, "0");
+  }
+  return `bb_p2p_${hex}_`;
 }

@@ -13,6 +13,8 @@ import {
 } from "./deterministic-port";
 
 export const BACKGROUND_SUSPEND_GRACE_MS = 15_000;
+const MAX_LOOPBACK_REDIRECTS = 10;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export interface EnsureP2PTunnelOptions {
   serverPublicKey: string;
@@ -33,6 +35,13 @@ export interface ActiveP2PTunnel {
   status: "ready";
 }
 
+export interface P2PTunnelClosedEvent {
+  serverPublicKey: string;
+  tunnelId: number;
+  reason?: string;
+  fatal?: boolean;
+}
+
 export interface MobileP2PTunnelControllerDeps {
   bridge: BbHolepunchP2pBridge;
   appState?: AppStateLike;
@@ -47,12 +56,29 @@ interface PendingStartEntry {
   cancelled: boolean;
 }
 
-function parseLoopbackPort(rawUrl: string): number | null {
+function parseLoopbackPort(
+  rawUrl: string,
+  allowedProtocols: readonly string[],
+): number | null {
   try {
     const parsed = new URL(rawUrl);
+    if (!allowedProtocols.includes(parsed.protocol)) return null;
     if (parsed.hostname !== P2P_LOOPBACK_HOST) return null;
     const port = Number(parsed.port);
     return Number.isInteger(port) && port > 0 && port <= 65_535 ? port : null;
+  } catch {
+    return null;
+  }
+}
+
+function isHttpLoopbackUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:") return null;
+    if (parsed.hostname !== P2P_LOOPBACK_HOST) return null;
+    const port = Number(parsed.port);
+    if (!Number.isInteger(port) || port <= 0 || port > 65_535) return null;
+    return parsed;
   } catch {
     return null;
   }
@@ -62,22 +88,95 @@ export function withP2PLoopbackFetchHeader(
   baseFetch: typeof fetch,
   resolveToken: (url: string) => string | null,
 ): typeof fetch {
-  return (input, init) => {
+  return async (input, init) => {
     const rawUrl =
       typeof input === "string"
         ? input
         : input instanceof URL
           ? input.href
           : input.url;
-    const token = resolveToken(rawUrl);
-    if (token === null || token.length === 0) {
+    const parsedInitial = isHttpLoopbackUrl(rawUrl);
+    const token = parsedInitial !== null ? resolveToken(rawUrl) : null;
+    if (parsedInitial === null || token === null || token.length === 0) {
       return baseFetch(input, init);
     }
-    const headers = new Headers(
+
+    const baseHeaders = new Headers(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    headers.set(P2P_LOOPBACK_TOKEN_HEADER, token);
-    return baseFetch(input, { ...init, headers });
+    baseHeaders.set(P2P_LOOPBACK_TOKEN_HEADER, token);
+
+    const requestedRedirect = init?.redirect ?? "follow";
+    if (requestedRedirect !== "follow") {
+      return baseFetch(input, { ...init, headers: baseHeaders });
+    }
+
+    let currentInput: Parameters<typeof fetch>[0] = input;
+    let currentUrl = parsedInitial;
+    let currentOrigin = parsedInitial.origin;
+    let currentInit: RequestInit = {
+      ...init,
+      headers: baseHeaders,
+      redirect: "manual",
+    };
+
+    for (let hop = 0; hop <= MAX_LOOPBACK_REDIRECTS; hop += 1) {
+      const response = await baseFetch(currentInput, currentInit);
+      if (!REDIRECT_STATUSES.has(response.status)) {
+        return response;
+      }
+      const location = response.headers.get("location");
+      if (location === null || location.length === 0) {
+        return response;
+      }
+      if (hop === MAX_LOOPBACK_REDIRECTS) {
+        throw new Error("Too many redirects");
+      }
+
+      const nextUrl = new URL(location, currentUrl);
+      const nextHeaders = new Headers(currentInit.headers);
+      const sameOrigin = nextUrl.origin === currentOrigin;
+      const nextToken =
+        sameOrigin && isHttpLoopbackUrl(nextUrl.href) !== null
+          ? resolveToken(nextUrl.href)
+          : null;
+      if (nextToken !== null && nextToken.length > 0) {
+        nextHeaders.set(P2P_LOOPBACK_TOKEN_HEADER, nextToken);
+      } else {
+        nextHeaders.delete(P2P_LOOPBACK_TOKEN_HEADER);
+      }
+
+      const prevMethod = (
+        currentInit.method ??
+        (currentInput instanceof Request ? currentInput.method : "GET")
+      ).toUpperCase();
+      const switchToGet =
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) &&
+          prevMethod === "POST");
+
+      const nextInit: RequestInit = {
+        ...currentInit,
+        headers: nextHeaders,
+        redirect: sameOrigin ? "manual" : "follow",
+        ...(switchToGet ? { method: "GET", body: undefined } : {}),
+      };
+      if (switchToGet) {
+        nextHeaders.delete("content-length");
+        nextHeaders.delete("content-type");
+      }
+
+      if (!sameOrigin) {
+        return baseFetch(nextUrl.href, nextInit);
+      }
+
+      currentInput = nextUrl.href;
+      currentUrl = nextUrl;
+      currentOrigin = nextUrl.origin;
+      currentInit = nextInit;
+    }
+
+    throw new Error("Too many redirects");
   };
 }
 
@@ -90,7 +189,10 @@ export function appendP2PLoopbackTokenToSocketUrl(
   }
   try {
     const parsed = new URL(socketUrl);
-    if (parsed.hostname !== P2P_LOOPBACK_HOST) {
+    if (
+      (parsed.protocol !== "ws:" && parsed.protocol !== "http:") ||
+      parsed.hostname !== P2P_LOOPBACK_HOST
+    ) {
       return socketUrl;
     }
     parsed.searchParams.set(P2P_LOOPBACK_TOKEN_QUERY, token);
@@ -103,10 +205,13 @@ export function appendP2PLoopbackTokenToSocketUrl(
 export class MobileP2PTunnelController {
   private readonly bridge: BbHolepunchP2pBridge;
   private readonly suspendGraceMs: number;
-  private readonly onTunnelClosed:
+  private readonly onTunnelClosedCallback:
     | ((serverPublicKey: string, reason?: string) => void)
     | undefined;
   private readonly onNetworkChanged: (() => void) | undefined;
+  private readonly tunnelClosedListeners = new Set<
+    (event: P2PTunnelClosedEvent) => void
+  >();
 
   private readonly activeByPeer = new Map<string, ActiveP2PTunnel>();
   private readonly peerByTunnelId = new Map<number, string>();
@@ -121,7 +226,7 @@ export class MobileP2PTunnelController {
   constructor(deps: MobileP2PTunnelControllerDeps) {
     this.bridge = deps.bridge;
     this.suspendGraceMs = deps.suspendGraceMs ?? BACKGROUND_SUSPEND_GRACE_MS;
-    this.onTunnelClosed = deps.onTunnelClosed;
+    this.onTunnelClosedCallback = deps.onTunnelClosed;
     this.onNetworkChanged = deps.onNetworkChanged;
 
     this.eventSubscription = this.bridge.onTunnelEvent((event) => {
@@ -149,12 +254,19 @@ export class MobileP2PTunnelController {
     this.bridge.warmup();
   }
 
+  onTunnelClosed(listener: (event: P2PTunnelClosedEvent) => void): () => void {
+    this.tunnelClosedListeners.add(listener);
+    return () => {
+      this.tunnelClosedListeners.delete(listener);
+    };
+  }
+
   getActiveTunnel(serverPublicKey: string): ActiveP2PTunnel | null {
     return this.activeByPeer.get(serverPublicKey) ?? null;
   }
 
   getLoopbackTokenForUrl(rawUrl: string): string | null {
-    const port = parseLoopbackPort(rawUrl);
+    const port = parseLoopbackPort(rawUrl, ["http:", "ws:"]);
     if (port === null) return null;
     for (const active of this.activeByPeer.values()) {
       if (active.localPort === port && active.loopbackToken.length > 0) {
@@ -258,6 +370,21 @@ export class MobileP2PTunnelController {
     return startPromise;
   }
 
+  stopTunnelById(serverPublicKey: string, tunnelId: number): void {
+    const active = this.activeByPeer.get(serverPublicKey);
+    if (active !== undefined && active.tunnelId === tunnelId) {
+      this.activeByPeer.delete(serverPublicKey);
+      this.peerByTunnelId.delete(tunnelId);
+      this.bridge.stopTunnel(tunnelId);
+      return;
+    }
+    const mappedPeer = this.peerByTunnelId.get(tunnelId);
+    if (mappedPeer === serverPublicKey) {
+      this.peerByTunnelId.delete(tunnelId);
+      this.bridge.stopTunnel(tunnelId);
+    }
+  }
+
   stopTunnelForPeer(serverPublicKey: string): void {
     const inflight = this.inflightByPeer.get(serverPublicKey);
     if (inflight !== undefined) {
@@ -338,7 +465,15 @@ export class MobileP2PTunnelController {
     this.appStateSubscription?.remove();
     this.appStateSubscription = null;
     this.eventSubscription.remove();
+    this.tunnelClosedListeners.clear();
     this.stopAllTunnels();
+  }
+
+  private emitTunnelClosed(event: P2PTunnelClosedEvent): void {
+    this.onTunnelClosedCallback?.(event.serverPublicKey, event.reason);
+    for (const listener of Array.from(this.tunnelClosedListeners)) {
+      listener(event);
+    }
   }
 
   private scheduleBackgroundSuspend(): void {
@@ -373,11 +508,21 @@ export class MobileP2PTunnelController {
     if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
       this.warmedUp = false;
       this.suspended = false;
-      const evicted = Array.from(this.activeByPeer.keys());
+      for (const entry of this.inflightByPeer.values()) {
+        entry.cancelled = true;
+      }
+      this.inflightByPeer.clear();
+      const evicted = Array.from(this.activeByPeer.values());
       this.activeByPeer.clear();
       this.peerByTunnelId.clear();
-      for (const peerKey of evicted) {
-        this.onTunnelClosed?.(peerKey, event.message ?? event.code);
+      const reason = event.message ?? event.code;
+      for (const active of evicted) {
+        this.emitTunnelClosed({
+          serverPublicKey: active.serverPublicKey,
+          tunnelId: active.tunnelId,
+          ...(reason === undefined ? {} : { reason }),
+          fatal: true,
+        });
       }
       return;
     }
@@ -413,7 +558,13 @@ export class MobileP2PTunnelController {
         const active = this.activeByPeer.get(peerKey);
         if (active?.tunnelId === event.tunnelId) {
           this.activeByPeer.delete(peerKey);
-          this.onTunnelClosed?.(peerKey, event.reason ?? event.message);
+          const reason = event.reason ?? event.message;
+          this.emitTunnelClosed({
+            serverPublicKey: peerKey,
+            tunnelId: event.tunnelId,
+            ...(reason === undefined ? {} : { reason }),
+            ...(event.fatal === undefined ? {} : { fatal: event.fatal }),
+          });
         }
       }
     }

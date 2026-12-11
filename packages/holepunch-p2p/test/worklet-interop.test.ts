@@ -37,6 +37,8 @@ interface WorkletCoreModule {
   LOOPBACK_TOKEN_HEADER: string;
   LOOPBACK_TOKEN_COOKIE: string;
   LOOPBACK_TOKEN_QUERY: string;
+  peerCookiePrefixFromHex(peerHex: string): string;
+  publicErrorMessage(code: string): string;
   encodeIpcFrame(
     b4aLib: typeof b4a,
     op: number,
@@ -251,14 +253,26 @@ async function startBackendServer(): Promise<{
 }> {
   let requests = 0;
   let wsUrl: string | null = null;
+  let addrPort = 0;
   const server = http.createServer((req, res) => {
     requests += 1;
+    if (req.url === "/login") {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "set-cookie": [
+          `bb_session_${addrPort}=session_for_${addrPort}; Path=/; HttpOnly; SameSite=Lax`,
+        ],
+      });
+      res.end(JSON.stringify({ ok: true, serverPort: addrPort }));
+      return;
+    }
     if (req.url === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           ok: true,
           via: "worklet-p2p",
+          serverPort: addrPort,
           tokenHeader: req.headers["x-bb-p2p-token"] ?? null,
           cookieHeader: req.headers.cookie ?? null,
         }),
@@ -293,6 +307,7 @@ async function startBackendServer(): Promise<{
   if (!addr || typeof addr === "string") {
     throw new Error("Backend server failed to bind");
   }
+  addrPort = addr.port;
   return {
     port: addr.port,
     requestCount: () => requests,
@@ -410,6 +425,12 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     );
     expect(rejectedEvt.body.status).toBe("error");
     expect(rejectedEvt.body.code).toBe("invalid_token");
+    expect(rejectedEvt.body.message).toBe(
+      core.publicErrorMessage("invalid_token"),
+    );
+    expect(String(rejectedEvt.body.message)).not.toContain(
+      "invalid_secret_that_does_not_exist",
+    );
 
     const occupiedServer = net.createServer();
     await new Promise<void>((resolve) => {
@@ -442,8 +463,17 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     expect(readyEvt.body.clientPublicKey).toBe(worklet1.engine.clientPublicKey);
     expect(typeof readyEvt.body.deviceId).toBe("string");
 
-    const unauthRes = await fetch(`http://127.0.0.1:${boundPort}/health`);
-    expect(unauthRes.status).toBe(403);
+    const raw403Response = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(boundPort, "127.0.0.1");
+      const chunks: Buffer[] = [];
+      sock.on("data", (chunk: Buffer) => chunks.push(chunk));
+      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      sock.on("error", reject);
+      sock.write("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    });
+    expect(raw403Response).toContain("HTTP/1.1 403 Forbidden");
+    expect(raw403Response.endsWith("\r\n\r\nForbidden")).toBe(true);
+
     const wrongTokRes = await fetch(`http://127.0.0.1:${boundPort}/health`, {
       headers: { [core.LOOPBACK_TOKEN_HEADER]: "wrong-token" },
     });
@@ -459,25 +489,120 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     expect(await healthRes.json()).toEqual({
       ok: true,
       via: "worklet-p2p",
+      serverPort: backend.port,
       tokenHeader: null,
       cookieHeader: null,
     });
 
-    const cookieScopedRes = await fetch(
-      `http://127.0.0.1:${boundPort}/health`,
-      {
-        headers: {
-          cookie: `${core.LOOPBACK_TOKEN_COOKIE}=${loopbackToken}; bb_session_${boundPort}=own_peer_cookie; bb_session_55555=foreign_peer_cookie`,
-        },
-      },
+    const requestsBeforePipeline = backend.requestCount();
+    const pipelinedRaw = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(boundPort, "127.0.0.1");
+      const chunks: Buffer[] = [];
+      sock.on("data", (chunk: Buffer) => chunks.push(chunk));
+      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      sock.on("error", reject);
+      sock.write(
+        `GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n${core.LOOPBACK_TOKEN_HEADER}: ${loopbackToken}\r\n\r\n` +
+          "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+      );
+    });
+    expect(pipelinedRaw).toContain("HTTP/1.1 200 OK");
+    expect(pipelinedRaw.toLowerCase()).toContain("connection: close");
+    expect(backend.requestCount()).toBe(requestsBeforePipeline + 1);
+
+    const peerAHex = b4a.toString(p2pServer.publicKey, "hex");
+    const peerAPrefix = core.peerCookiePrefixFromHex(peerAHex);
+    const loginResA = await fetch(`http://127.0.0.1:${boundPort}/login`, {
+      headers: { [core.LOOPBACK_TOKEN_HEADER]: loopbackToken },
+    });
+    expect(loginResA.status).toBe(200);
+    const setCookieA = loginResA.headers.get("set-cookie") ?? "";
+    expect(setCookieA).toContain(
+      `${peerAPrefix}bb_session_${backend.port}=session_for_${backend.port}`,
     );
-    expect(cookieScopedRes.status).toBe(200);
-    expect(await cookieScopedRes.json()).toEqual({
+
+    const serverBDataDir = path.join(tmpRoot, "server-b");
+    fs.mkdirSync(serverBDataDir, { recursive: true });
+    const backendB = await startBackendServer();
+    cleanups.push(() => backendB.close());
+    const p2pServerB = new HolepunchP2PServer({
+      dataDir: serverBDataDir,
+      targetPort: backendB.port,
+      bootstrap: [dhtNet.bootstrapAddr],
+      dhtHost: "127.0.0.1",
+      heartbeatIntervalMs: 60_000,
+    });
+    await p2pServerB.start();
+    cleanups.push(() => p2pServerB.stop());
+    const offerB = p2pServerB.createPairingOffer({ deviceName: "Pixel Test" });
+    worklet1.sendCommand(core.OP_START_TUNNEL, 20, {
+      serverPublicKey: p2pServerB.publicKeyB64Url,
+      pairingSecret: offerB.token.secret,
+      localPort: 0,
+      deviceName: "Pixel Test",
+    });
+    const readyEvtB = await worklet1.waitForEvent(
+      (evt) => evt.tunnelId === 20 && evt.op === core.EVT_TUNNEL_READY,
+    );
+    const boundPortB = Number(readyEvtB.body.port);
+    const loopbackTokenB = String(readyEvtB.body.loopbackToken ?? "");
+    const peerBHex = b4a.toString(p2pServerB.publicKey, "hex");
+    const peerBPrefix = core.peerCookiePrefixFromHex(peerBHex);
+    expect(peerAPrefix).not.toBe(peerBPrefix);
+
+    const loginResB = await fetch(`http://127.0.0.1:${boundPortB}/login`, {
+      headers: { [core.LOOPBACK_TOKEN_HEADER]: loopbackTokenB },
+    });
+    expect(loginResB.status).toBe(200);
+    expect(loginResB.headers.get("set-cookie") ?? "").toContain(
+      `${peerBPrefix}bb_session_${backendB.port}=session_for_${backendB.port}`,
+    );
+
+    const sharedJarForA = [
+      `${core.LOOPBACK_TOKEN_COOKIE}=${loopbackToken}`,
+      `${peerAPrefix}bb_session_${backend.port}=session_for_${backend.port}`,
+      `${peerBPrefix}bb_session_${backendB.port}=session_for_${backendB.port}`,
+      `bb_session_${backend.port}=unscoped_forged`,
+    ].join("; ");
+    const cookieScopedResA = await fetch(
+      `http://127.0.0.1:${boundPort}/health`,
+      { headers: { cookie: sharedJarForA } },
+    );
+    expect(cookieScopedResA.status).toBe(200);
+    expect(await cookieScopedResA.json()).toEqual({
       ok: true,
       via: "worklet-p2p",
+      serverPort: backend.port,
       tokenHeader: null,
-      cookieHeader: `bb_session_${boundPort}=own_peer_cookie`,
+      cookieHeader: `bb_session_${backend.port}=session_for_${backend.port}`,
     });
+
+    const sharedJarForB = [
+      `${core.LOOPBACK_TOKEN_COOKIE}=${loopbackTokenB}`,
+      `${peerAPrefix}bb_session_${backend.port}=session_for_${backend.port}`,
+      `${peerBPrefix}bb_session_${backendB.port}=session_for_${backendB.port}`,
+      `bb_session_${backendB.port}=unscoped_forged`,
+    ].join("; ");
+    const cookieScopedResB = await fetch(
+      `http://127.0.0.1:${boundPortB}/health`,
+      { headers: { cookie: sharedJarForB } },
+    );
+    expect(cookieScopedResB.status).toBe(200);
+    expect(await cookieScopedResB.json()).toEqual({
+      ok: true,
+      via: "worklet-p2p",
+      serverPort: backendB.port,
+      tokenHeader: null,
+      cookieHeader: `bb_session_${backendB.port}=session_for_${backendB.port}`,
+    });
+
+    worklet1.sendCommand(core.OP_STOP_TUNNEL, 20);
+    await worklet1.waitForEvent(
+      (evt) =>
+        evt.tunnelId === 20 &&
+        evt.op === core.EVT_TUNNEL_STATUS &&
+        evt.body.status === "closed",
+    );
 
     const binaryPayload = crypto.randomBytes(128 * 1024);
     const echoRes = await fetch(`http://127.0.0.1:${boundPort}/echo`, {
@@ -656,5 +781,87 @@ describe("Android BareKit worklet <-> Phase 2 HolepunchP2PServer wire interop", 
     await muxClosedPromise;
     expect(localSocket.destroyed || localSocketClosed).toBe(true);
     expect(muxClosed).toBe(true);
+  });
+
+  it("keeps DHT suspended across queued start/network-changed and completes first-time pairing on resume", async () => {
+    const core = loadWorkletCoreWithoutGlobalProcess();
+    const tmpRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "bb-worklet-suspend-"),
+    );
+    const serverDataDir = path.join(tmpRoot, "server");
+    const mobileDataDir = path.join(tmpRoot, "mobile");
+    fs.mkdirSync(serverDataDir, { recursive: true });
+    fs.mkdirSync(mobileDataDir, { recursive: true });
+    cleanups.push(async () => {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    const dhtNet = await LocalDhtNetwork.create();
+    cleanups.push(() => dhtNet.destroy());
+
+    const backend = await startBackendServer();
+    cleanups.push(() => backend.close());
+
+    const p2pServer = new HolepunchP2PServer({
+      dataDir: serverDataDir,
+      targetPort: backend.port,
+      bootstrap: [dhtNet.bootstrapAddr],
+      dhtHost: "127.0.0.1",
+      heartbeatIntervalMs: 60_000,
+    });
+    await p2pServer.start();
+    cleanups.push(() => p2pServer.stop());
+
+    const worklet = createWorkletIpcHarness(core, mobileDataDir, [
+      dhtNet.bootstrapAddr,
+    ]);
+    cleanups.push(() => worklet.destroy());
+
+    worklet.sendCommand(core.OP_WARMUP, 0);
+    await worklet.waitForEvent((evt) => evt.op === core.EVT_WORKLET_READY);
+
+    const offer = p2pServer.createPairingOffer({
+      deviceName: "Suspended Pixel",
+    });
+
+    worklet.sendCommand(core.OP_START_TUNNEL, 1, {
+      serverPublicKey: p2pServer.publicKeyB64Url,
+      pairingSecret: offer.token.secret,
+      localPort: 0,
+      deviceName: "Suspended Pixel",
+    });
+    worklet.sendCommand(core.OP_SUSPEND, 0);
+
+    await worklet.waitForEvent(
+      (evt) =>
+        evt.tunnelId === 1 &&
+        evt.op === core.EVT_TUNNEL_STATUS &&
+        evt.body.status === "suspended",
+    );
+
+    worklet.sendCommand(core.OP_NETWORK_CHANGED, 0);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    const prematureReady = worklet.events.some(
+      (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
+    );
+    const prematureError = worklet.events.some(
+      (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_ERROR,
+    );
+    expect(prematureReady).toBe(false);
+    expect(prematureError).toBe(false);
+
+    const beforeResume = worklet.cursor();
+    worklet.sendCommand(core.OP_RESUME, 0);
+    const readyEvt = await worklet.waitForEvent(
+      (evt) => evt.tunnelId === 1 && evt.op === core.EVT_TUNNEL_READY,
+      beforeResume,
+    );
+    const port = Number(readyEvt.body.port);
+    const token = String(readyEvt.body.loopbackToken ?? "");
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { [core.LOOPBACK_TOKEN_HEADER]: token },
+    });
+    expect(res.status).toBe(200);
   });
 });

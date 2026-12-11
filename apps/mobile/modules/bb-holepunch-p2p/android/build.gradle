@@ -10,12 +10,30 @@ useCoreDependencies()
 useExpoPublishing()
 useDefaultAndroidSdkVersions()
 
+def supportedP2pAbis = ['arm64-v8a', 'x86_64'] as Set
+def rawArchitectures = (findProperty('reactNativeArchitectures') ?: 'arm64-v8a').toString()
+def requestedP2pAbis = rawArchitectures
+  .split(',')
+  .collect { it.trim() }
+  .findAll { !it.isEmpty() }
+  .unique()
+if (requestedP2pAbis.isEmpty()) {
+  requestedP2pAbis = ['arm64-v8a']
+}
+def unsupportedP2pAbis = requestedP2pAbis.findAll { !supportedP2pAbis.contains(it) }
+if (!unsupportedP2pAbis.isEmpty()) {
+  throw new GradleException(
+    "bb-holepunch-p2p supports Android ABIs ${supportedP2pAbis.sort().join(', ')} only (unsupported reactNativeArchitectures: ${unsupportedP2pAbis.join(', ')})."
+  )
+}
+
 android {
   namespace 'expo.modules.bbholepunchp2p'
 
   defaultConfig {
+    consumerProguardFiles 'consumer-rules.pro'
     ndk {
-      abiFilters 'arm64-v8a'
+      abiFilters(*requestedP2pAbis)
     }
   }
 
@@ -37,22 +55,25 @@ android {
 def verifyWorkletArtifacts = tasks.register('verifyBbHolepunchP2pWorkletArtifacts') {
   doLast {
     def bundleFile = file('src/main/generated-assets/bb-p2p-worklet.bundle')
-    def bareKitLib = file('src/main/generated-jniLibs/arm64-v8a/libbare-kit.so')
-    def forbiddenCppLib = file('src/main/generated-jniLibs/arm64-v8a/libc++_shared.so')
+    def abiArg = requestedP2pAbis.join(',')
     if (!bundleFile.exists() || bundleFile.length() == 0L) {
       throw new GradleException(
-        "Missing BareKit worklet bundle at ${bundleFile}. Run 'node apps/mobile/modules/bb-holepunch-p2p/worklet/pack.mjs' (or use apps/mobile/scripts/build-android-local.sh) before building Android."
+        "Missing BareKit worklet bundle at ${bundleFile}. Run 'node apps/mobile/modules/bb-holepunch-p2p/worklet/pack.mjs --abi ${abiArg}' (or use apps/mobile/scripts/build-android-local.sh) before building Android."
       )
     }
-    if (!bareKitLib.exists() || bareKitLib.length() == 0L) {
-      throw new GradleException(
-        "Missing arm64-v8a libbare-kit.so at ${bareKitLib}. Set BB_BARE_KIT_LIB_PATH or place libbare-kit.so in vendor/bare-kit/android/arm64-v8a/ and run worklet/pack.mjs."
-      )
-    }
-    if (forbiddenCppLib.exists()) {
-      throw new GradleException(
-        "Forbidden duplicate libc++_shared.so found at ${forbiddenCppLib}. Remove it so React Native's libc++_shared.so is used exclusively."
-      )
+    requestedP2pAbis.each { abi ->
+      def bareKitLib = file("src/main/generated-jniLibs/${abi}/libbare-kit.so")
+      def forbiddenCppLib = file("src/main/generated-jniLibs/${abi}/libc++_shared.so")
+      if (!bareKitLib.exists() || bareKitLib.length() == 0L) {
+        throw new GradleException(
+          "Missing ${abi} libbare-kit.so at ${bareKitLib}. Run 'node apps/mobile/modules/bb-holepunch-p2p/worklet/pack.mjs --abi ${abiArg}' before building Android."
+        )
+      }
+      if (forbiddenCppLib.exists()) {
+        throw new GradleException(
+          "Forbidden duplicate libc++_shared.so found at ${forbiddenCppLib}. Remove it so React Native's libc++_shared.so is used exclusively."
+        )
+      }
     }
   }
 }

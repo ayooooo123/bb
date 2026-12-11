@@ -9,6 +9,7 @@ import {
   adoptDirectDevice,
   checkDirectServer,
   pairDirectServer,
+  probeDirectServerWithDevice,
 } from "./direct-pairing";
 
 function server() {
@@ -93,5 +94,48 @@ describe("direct server sign-in", () => {
     });
     expect(device?.credentialId).toBe("acc_phone");
     expect(written.get("acc_phone")).toEqual(device);
+  });
+
+  it("returns the redeemed device record on transient probe failure so retry skips re-redeeming", async () => {
+    const fake = server();
+    let failHealthOnce = true;
+    const flakyFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (new URL(url).pathname === "/health" && failHealthOnce) {
+        failHealthOnce = false;
+        throw new Error("temporary failure");
+      }
+      return fake.fetch(input, init);
+    };
+
+    const first = await pairDirectServer({
+      serverUrl: FAKE_SERVER_URL,
+      code: "ABCDE-FGHJK",
+      label: "bb mobile on test",
+      crypto: nodeDeviceCrypto,
+      fetchImpl: flakyFetch,
+    });
+    expect(first.kind).toBe("failed");
+    if (first.kind !== "failed" || first.device === undefined) {
+      throw new Error("expected failed check with retained device");
+    }
+
+    const retried = await probeDirectServerWithDevice({
+      serverUrl: FAKE_SERVER_URL,
+      record: first.device,
+      crypto: nodeDeviceCrypto,
+      fetchImpl: flakyFetch,
+    });
+    expect(retried.kind).toBe("ready");
+    expect(
+      fake.calls.filter(
+        (call) => call === "POST /api/v1/access/pairings/redeem",
+      ),
+    ).toHaveLength(1);
   });
 });

@@ -19,6 +19,7 @@ import {
   deterministicP2PLocalPort,
   encodeP2PPublicKeyBase64Url,
   p2pLoopbackUrl,
+  p2pPeerCookiePrefix,
 } from "./index";
 
 function createMemoryStorage(): SecureStorageLike & {
@@ -192,9 +193,11 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
     const appState = fakeAppState();
     const cookieStore = createFakeCookieStore();
     const portUpdates: Array<{ id: string; url: string; port: number }> = [];
-    const releasedPeers: string[] = [];
+    const releasedCalls: Array<{ peer: string; tunnelId: number | undefined }> =
+      [];
 
     let resolveTunnelA!: (value: {
+      tunnelId: number;
       localPort: number;
       localBaseUrl: string;
       loopbackToken: string;
@@ -202,6 +205,7 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
     const ensureP2PTunnel = vi.fn((profile: DirectServerProfile) => {
       if (profile.id === "p2p_a") {
         return new Promise<{
+          tunnelId: number;
           localPort: number;
           localBaseUrl: string;
           loopbackToken: string;
@@ -210,12 +214,15 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
         });
       }
       return Promise.resolve({
+        tunnelId: 2,
         localPort: portB,
         localBaseUrl: p2pLoopbackUrl(portB),
         loopbackToken: "tok_peer_b",
       });
     });
 
+    const serverPortA = 41_234;
+    const serverPortB = 41_235;
     const authByProfileId = new Map<string, DirectDeviceAuth>([
       [
         "p2p_a",
@@ -226,7 +233,7 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
           fetch: (input, init) => fetch(input, init),
           mintBrowserSession: async (): Promise<DeviceBrowserSession> => ({
             token: "bbs_peer_a_secret",
-            cookieName: `bb_session_${fallbackPortA}`,
+            cookieName: `bb_session_${serverPortA}`,
             expiresAt: Date.now() + 3_600_000,
           }),
           websocketUrl: async (url) => url,
@@ -242,7 +249,7 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
           fetch: (input, init) => fetch(input, init),
           mintBrowserSession: async (): Promise<DeviceBrowserSession> => ({
             token: "bbs_peer_b_secret",
-            cookieName: `bb_session_${portB}`,
+            cookieName: `bb_session_${serverPortB}`,
             expiresAt: Date.now() + 3_600_000,
           }),
           websocketUrl: async (url) => url,
@@ -257,8 +264,8 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
       cookieStore,
       deviceAuthFor: async (profile) => authByProfileId.get(profile.id) ?? null,
       ensureP2PTunnel,
-      releaseP2PTunnel: (profile) => {
-        releasedPeers.push(profile.p2p.serverPublicKey);
+      releaseP2PTunnel: (profile, tunnelId) => {
+        releasedCalls.push({ peer: profile.p2p.serverPublicKey, tunnelId });
       },
       onP2PTunnelUrlChanged: (profileId, serverUrl, localPort) => {
         portUpdates.push({ id: profileId, url: serverUrl, port: localPort });
@@ -285,6 +292,7 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
     expect(sockets.sockets).toHaveLength(0);
 
     resolveTunnelA({
+      tunnelId: 1,
       localPort: fallbackPortA,
       localBaseUrl: p2pLoopbackUrl(fallbackPortA),
       loopbackToken: "tok_peer_a",
@@ -305,30 +313,38 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
       `http://127.0.0.1:${fallbackPortA}`,
     );
 
+    const prefixA = p2pPeerCookiePrefix(keyA);
+    const prefixB = p2pPeerCookiePrefix(keyB);
     const jarAfterA = cookieStore.cookiesByHost.get("127.0.0.1");
     expect(jarAfterA?.get(P2P_LOOPBACK_TOKEN_COOKIE)?.value).toBe("tok_peer_a");
-    expect(jarAfterA?.get(`bb_session_${fallbackPortA}`)?.value).toBe(
+    expect(jarAfterA?.get(`${prefixA}bb_session_${serverPortA}`)?.value).toBe(
       "bbs_peer_a_secret",
     );
 
     connector.activate(profileB);
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(releasedPeers).toEqual([keyA]);
+    expect(releasedCalls).toEqual([{ peer: keyA, tunnelId: 1 }]);
     expect(sockets.sockets).toHaveLength(2);
     expect(sockets.latest().url).toBe(`ws://127.0.0.1:${portB}/ws`);
 
     const jarAfterB = cookieStore.cookiesByHost.get("127.0.0.1");
     expect(jarAfterB?.get(P2P_LOOPBACK_TOKEN_COOKIE)?.value).toBe("tok_peer_b");
-    expect(jarAfterB?.get(`bb_session_${portB}`)?.value).toBe(
+    expect(jarAfterB?.get(`${prefixB}bb_session_${serverPortB}`)?.value).toBe(
       "bbs_peer_b_secret",
     );
-    expect(jarAfterB?.has(`bb_session_${fallbackPortA}`)).toBe(false);
+    expect(prefixA).not.toBe(prefixB);
 
     connector.activate(null);
     await vi.advanceTimersByTimeAsync(0);
-    expect(releasedPeers).toEqual([keyA, keyB]);
-    expect(cookieStore.cookiesByHost.has("127.0.0.1")).toBe(false);
+    expect(releasedCalls).toEqual([
+      { peer: keyA, tunnelId: 1 },
+      { peer: keyB, tunnelId: 2 },
+    ]);
+    expect(
+      cookieStore.cookiesByHost.get("127.0.0.1")?.get(P2P_LOOPBACK_TOKEN_COOKIE)
+        ?.value,
+    ).toBe("");
   });
 
   it("reports tunnel errors and retries when foregrounded", async () => {
@@ -396,6 +412,153 @@ describe("P2P ServerProfile persistence & ActiveProfileConnector delegation", ()
     expect(connector.getSnapshot()?.session).toEqual({ status: "idle" });
     expect(sockets.sockets).toHaveLength(1);
     expect(sockets.latest().url).toBe(`ws://127.0.0.1:${port}/ws`);
+
+    connector.activate(null);
+  });
+
+  it("uses exact tunnelId ownership on same-peer reactivation and re-gates WebView on worklet EOF", async () => {
+    const peerKey = generateServerKeyB64Url();
+    const port1 = deterministicP2PLocalPort(peerKey);
+    const port2 = port1 === 64_999 ? port1 - 1 : port1 + 1;
+
+    const profileGen1: DirectServerProfile = {
+      id: "p2p_same",
+      mode: "direct",
+      serverUrl: p2pLoopbackUrl(port1),
+      label: "Same Peer",
+      createdAt: 0,
+      access: null,
+      p2p: { serverPublicKey: peerKey, localPort: port1 },
+    };
+    const profileGen2: DirectServerProfile = {
+      ...profileGen1,
+      serverUrl: p2pLoopbackUrl(port2),
+      p2p: { serverPublicKey: peerKey, localPort: port2 },
+    };
+
+    const sockets = createFakeSocketFactory();
+    const registry = createProfileClientRegistry({
+      sdk: {
+        fetch: async () => new Response("{}", { status: 200 }),
+        realtime: { socketFactory: sockets, onInvalidMessage: () => {} },
+      },
+    });
+    const appState = fakeAppState();
+    const cookieStore = createFakeCookieStore();
+
+    let nextTunnelId = 10;
+    const pendingTunnelResolvers: Array<
+      (endpoint: {
+        tunnelId: number;
+        localPort: number;
+        localBaseUrl: string;
+        loopbackToken: string;
+      }) => void
+    > = [];
+    const ensureP2PTunnel = vi.fn(() => {
+      return new Promise<{
+        tunnelId: number;
+        localPort: number;
+        localBaseUrl: string;
+        loopbackToken: string;
+      }>((resolve) => {
+        pendingTunnelResolvers.push(resolve);
+      });
+    });
+
+    const released: Array<{ peer: string; tunnelId: number | undefined }> = [];
+    const closedListeners = new Set<
+      (event: {
+        serverPublicKey: string;
+        tunnelId?: number;
+        reason?: string;
+        fatal?: boolean;
+      }) => void
+    >();
+
+    const connector = createActiveProfileConnector({
+      registry,
+      appState,
+      cookieStore,
+      deviceAuthFor: async () => null,
+      ensureP2PTunnel,
+      releaseP2PTunnel: (profile, tunnelId) => {
+        released.push({ peer: profile.p2p.serverPublicKey, tunnelId });
+      },
+      subscribeP2PTunnelClosed: (listener) => {
+        closedListeners.add(listener);
+        return () => {
+          closedListeners.delete(listener);
+        };
+      },
+      createSessionScheduler: () =>
+        createSessionScheduler({
+          cookieStore: { set: async () => true },
+          sessionCache: {
+            read: async () => null,
+            write: async () => {},
+            clear: async () => {},
+          },
+          fetchSession: async () => {
+            throw new Error("unused");
+          },
+        }),
+    });
+
+    connector.activate(profileGen1);
+    connector.activate(profileGen2);
+
+    pendingTunnelResolvers[0]!({
+      tunnelId: nextTunnelId,
+      localPort: port1,
+      localBaseUrl: p2pLoopbackUrl(port1),
+      loopbackToken: "tok_stale_10",
+    });
+    nextTunnelId += 1;
+    pendingTunnelResolvers[1]!({
+      tunnelId: nextTunnelId,
+      localPort: port2,
+      localBaseUrl: p2pLoopbackUrl(port2),
+      loopbackToken: "tok_live_11",
+    });
+    nextTunnelId += 1;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(released).toContainEqual({ peer: peerKey, tunnelId: 10 });
+    expect(released.some((entry) => entry.tunnelId === 11)).toBe(false);
+    expect(connector.getSnapshot()?.session).toEqual({ status: "idle" });
+    expect(connector.getSnapshot()?.profile.serverUrl).toBe(
+      p2pLoopbackUrl(port2),
+    );
+    expect(sockets.sockets).toHaveLength(1);
+
+    for (const listener of closedListeners) {
+      listener({
+        serverPublicKey: peerKey,
+        tunnelId: 11,
+        reason: "P2P worklet IPC closed unexpectedly.",
+        fatal: true,
+      });
+    }
+
+    expect(connector.getSnapshot()?.session).toEqual({
+      status: "authenticating",
+    });
+    expect(ensureP2PTunnel).toHaveBeenCalledTimes(3);
+
+    pendingTunnelResolvers[2]!({
+      tunnelId: nextTunnelId,
+      localPort: port2,
+      localBaseUrl: p2pLoopbackUrl(port2),
+      loopbackToken: "tok_recovered_12",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(connector.getSnapshot()?.session).toEqual({ status: "idle" });
+    expect(
+      cookieStore.cookiesByHost.get("127.0.0.1")?.get(P2P_LOOPBACK_TOKEN_COOKIE)
+        ?.value,
+    ).toBe("tok_recovered_12");
 
     connector.activate(null);
   });

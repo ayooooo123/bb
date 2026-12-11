@@ -11,6 +11,7 @@ export {
   adoptDirectDevice,
   checkDirectServer,
   pairDirectServer,
+  probeDirectServerWithDevice,
   type DirectServerCheck,
 } from "./direct-pairing";
 export { type ProfileStoreStatus } from "./profile-store";

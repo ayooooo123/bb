@@ -11,18 +11,18 @@ const {
   EVT_WORKLET_FATAL,
   createWorkletEngine,
   encodeIpcFrame,
-  sanitizeErrorMessage,
+  publicErrorMessage,
 } = require("./core");
 
 const ipc = (typeof Bare !== "undefined" && Bare.IPC) || BareKit.IPC;
 
-function emitFatal(code, error) {
+function emitFatal(code) {
   try {
     const payload = b4a.from(
       JSON.stringify({
         status: "error",
         code,
-        message: sanitizeErrorMessage(error),
+        message: publicErrorMessage(code),
         fatal: true,
       }),
       "utf8",
@@ -34,11 +34,11 @@ function emitFatal(code, error) {
 }
 
 if (typeof Bare !== "undefined" && typeof Bare.on === "function") {
-  Bare.on("uncaughtException", (error) => {
-    emitFatal("worklet_uncaught_exception", error);
+  Bare.on("uncaughtException", () => {
+    emitFatal("worklet_uncaught_exception");
   });
-  Bare.on("unhandledRejection", (error) => {
-    emitFatal("worklet_unhandled_rejection", error);
+  Bare.on("unhandledRejection", () => {
+    emitFatal("worklet_unhandled_rejection");
   });
 }
 
@@ -69,6 +69,6 @@ try {
       Protomux,
     },
   });
-} catch (error) {
-  emitFatal("worklet_startup_failed", error);
+} catch {
+  emitFatal("worklet_startup_failed");
 }

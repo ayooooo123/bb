@@ -36,14 +36,21 @@ export function getActiveProfileConnector(): ActiveProfileConnector {
           deviceName: describeThisDevice(),
         });
         return {
+          tunnelId: active.tunnelId,
           localPort: active.localPort,
           localBaseUrl: active.localBaseUrl,
           loopbackToken: active.loopbackToken,
         };
       },
-      releaseP2PTunnel: (profile) => {
-        p2pController.stopTunnelForPeer(profile.p2p.serverPublicKey);
+      releaseP2PTunnel: (profile, tunnelId) => {
+        if (tunnelId !== undefined) {
+          p2pController.stopTunnelById(profile.p2p.serverPublicKey, tunnelId);
+        } else {
+          p2pController.stopTunnelForPeer(profile.p2p.serverPublicKey);
+        }
       },
+      subscribeP2PTunnelClosed: (listener) =>
+        p2pController.onTunnelClosed(listener),
       onP2PTunnelUrlChanged: (profileId, serverUrl, localPort) => {
         const store = getProfileStore();
         const current = store
