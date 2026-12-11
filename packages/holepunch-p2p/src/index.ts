@@ -5,6 +5,7 @@ export {
   HolepunchP2PAuthError,
   HolepunchP2PClient,
   type HolepunchP2PClientOptions,
+  type HolepunchP2PConnectResult,
 } from "./client.js";
 export {
   DHT_NODES_CACHE_FILENAME,
@@ -24,10 +25,12 @@ export {
   type P2PKeypair,
 } from "./keypair.js";
 export {
+  assertValidEd25519PublicKey,
   decodePairingUri,
   decodePublicKeyBase64Url,
   encodePairingUri,
   encodePublicKeyBase64Url,
+  isValidEd25519PublicKey,
   PAIRING_URI_SCHEME,
   type EncodePairingUriInput,
   type PairingUriPayload,
@@ -42,14 +45,19 @@ export {
   type RedeemPairingTokenResult,
 } from "./peer-registry.js";
 export {
+  assertLoopbackIpv4Host,
+  createIsolatedProtomux,
   CTRL_PROTOCOL,
+  LOOPBACK_IPV4_HOST,
   MAX_CTRL_JSON_BYTES,
   MAX_PING_BYTES,
   MAX_RELAY_HINTS,
   MAX_TCP_FRAME_BYTES,
   PROTOCOL_VERSION,
+  safeUintCodec,
   TCP_MUX_PROTOCOL,
   TCP_SEND_CHUNK_BYTES,
+  wrapSafeCodec,
   type CtrlAuthRequest,
   type CtrlAuthResponse,
   type TcpDataFrame,

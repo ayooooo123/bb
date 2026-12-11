@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
 import net from "node:net";
-import * as c from "compact-encoding";
+import { performance } from "node:perf_hooks";
 import type HyperDHT from "hyperdht";
 import type { HyperDHTServer, HyperDHTStream } from "hyperdht";
-import Protomux, { type ProtomuxChannel, type ProtomuxMessage } from "protomux";
+import type Protomux from "protomux";
+import type { ProtomuxChannel, ProtomuxMessage } from "protomux";
+import { readP2PStreamBufferedBytes } from "./buffered-bytes.js";
 import {
   parseRelayThroughKey,
   readCachedDhtNodes,
@@ -13,19 +15,24 @@ import {
 import { loadOrCreateP2PKeypair, type P2PKeypair } from "./keypair.js";
 import { encodePairingUri } from "./pairing-uri.js";
 import {
+  DEFAULT_PAIRING_TOKEN_TTL_MS,
   PeerRegistry,
   type PairedDeviceRecord,
   type PairingTokenRecord,
 } from "./peer-registry.js";
 import {
+  assertLoopbackIpv4Host,
   createBoundedBufferCodec,
   createBoundedStringCodec,
+  createIsolatedProtomux,
   createRelayHintsCodec,
   CTRL_PROTOCOL,
+  LOOPBACK_IPV4_HOST,
   MAX_CTRL_JSON_BYTES,
   MAX_PING_BYTES,
   parseAuthRequest,
   PROTOCOL_VERSION,
+  safeUintCodec,
   TCP_MUX_PROTOCOL,
   type CtrlAuthResponse,
 } from "./protocol.js";
@@ -38,6 +45,7 @@ const MAX_MISSED_HEARTBEATS = 3;
 const STOP_TIMEOUT_MS = 5_000;
 const DHT_CACHE_LIMIT = 64;
 const AUTH_REJECT_FLUSH_MS = 250;
+const MAX_CTRL_BUFFERED_BYTES = 64 * 1024;
 
 export interface HolepunchP2PServerLogger {
   warn?: (message: string) => void;
@@ -48,12 +56,18 @@ export interface HolepunchP2PServerOptions {
   dataDir: string;
   targetPort: number;
   targetHost?: string;
+  dhtHost?: string;
   keypair?: P2PKeypair;
   peerRegistry?: PeerRegistry;
   bootstrap?: readonly string[];
   relayThrough?: Uint8Array | null;
   maxConnections?: number;
   maxConcurrentStreamsPerPeer?: number;
+  maxStreamWritableBytes?: number;
+  maxTotalWritableBytes?: number;
+  maxTransportBufferedBytes?: number;
+  highWaterMarkBytes?: number;
+  lowWaterMarkBytes?: number;
   preAuthTimeoutMs?: number;
   heartbeatIntervalMs?: number;
   now?: () => number;
@@ -82,6 +96,8 @@ interface ActivePeerSession {
   remotePublicKey: Uint8Array;
   remotePublicKeyHex: string;
   authenticated: boolean;
+  rejected: boolean;
+  preAuthDeadlineMs: number;
   deviceId: string | null;
   tcpMux: TcpMultiplexer | null;
   preAuthTimer: ReturnType<typeof setTimeout> | null;
@@ -93,13 +109,19 @@ interface ActivePeerSession {
 export class HolepunchP2PServer {
   private readonly dataDir: string;
   private readonly targetPort: number;
-  private readonly targetHost: string;
+  private readonly targetHost: typeof LOOPBACK_IPV4_HOST;
+  private readonly dhtHost: typeof LOOPBACK_IPV4_HOST | undefined;
   private readonly keypair: P2PKeypair;
   private readonly peerRegistry: PeerRegistry;
   private readonly bootstrap: readonly string[] | undefined;
   private readonly relayThrough: Uint8Array | null;
   private readonly maxConnections: number;
   private readonly maxConcurrentStreamsPerPeer: number | undefined;
+  private readonly maxStreamWritableBytes: number | undefined;
+  private readonly maxTotalWritableBytes: number | undefined;
+  private readonly maxTransportBufferedBytes: number | undefined;
+  private readonly highWaterMarkBytes: number | undefined;
+  private readonly lowWaterMarkBytes: number | undefined;
   private readonly preAuthTimeoutMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly logger: HolepunchP2PServerLogger | undefined;
@@ -120,14 +142,30 @@ export class HolepunchP2PServer {
   private listening = false;
   private stopped = false;
   private suspended = false;
+  private startPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
   private powerTransition: Promise<void> = Promise.resolve();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private readonly sessions = new Set<ActivePeerSession>();
 
   constructor(options: HolepunchP2PServerOptions) {
+    if (
+      !Number.isInteger(options.targetPort) ||
+      options.targetPort <= 0 ||
+      options.targetPort > 65_535
+    ) {
+      throw new Error(`Invalid targetPort: ${options.targetPort}`);
+    }
     this.dataDir = options.dataDir;
     this.targetPort = options.targetPort;
-    this.targetHost = options.targetHost ?? "127.0.0.1";
+    this.targetHost = assertLoopbackIpv4Host(
+      options.targetHost ?? LOOPBACK_IPV4_HOST,
+      "HolepunchP2PServer targetHost",
+    );
+    this.dhtHost =
+      options.dhtHost === undefined
+        ? undefined
+        : assertLoopbackIpv4Host(options.dhtHost, "HolepunchP2PServer dhtHost");
     this.keypair = options.keypair ?? loadOrCreateP2PKeypair(options.dataDir);
     this.peerRegistry =
       options.peerRegistry ??
@@ -148,6 +186,11 @@ export class HolepunchP2PServer {
         : parseRelayThroughKey(process.env.BB_P2P_RELAY_THROUGH);
     this.maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
     this.maxConcurrentStreamsPerPeer = options.maxConcurrentStreamsPerPeer;
+    this.maxStreamWritableBytes = options.maxStreamWritableBytes;
+    this.maxTotalWritableBytes = options.maxTotalWritableBytes;
+    this.maxTransportBufferedBytes = options.maxTransportBufferedBytes;
+    this.highWaterMarkBytes = options.highWaterMarkBytes;
+    this.lowWaterMarkBytes = options.lowWaterMarkBytes;
     this.preAuthTimeoutMs =
       options.preAuthTimeoutMs ?? DEFAULT_PRE_AUTH_TIMEOUT_MS;
     this.heartbeatIntervalMs =
@@ -213,15 +256,57 @@ export class HolepunchP2PServer {
       accessCode?: string;
     } = {},
   ): CreatePairingOfferResult {
-    const token = this.peerRegistry.createPairingToken(options);
-    const uri = encodePairingUri({
+    const ttlMs = options.ttlMs ?? DEFAULT_PAIRING_TOKEN_TTL_MS;
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw new Error("Pairing token TTL must be a positive number");
+    }
+    const normalizedAccessCode =
+      options.accessCode === undefined ? undefined : options.accessCode.trim();
+    if (
+      options.accessCode !== undefined &&
+      (normalizedAccessCode === undefined || normalizedAccessCode.length === 0)
+    ) {
+      throw new Error("Access code must not be empty when provided");
+    }
+    const normalizedDeviceName =
+      options.deviceName === undefined ? undefined : options.deviceName.trim();
+    if (
+      options.deviceName !== undefined &&
+      (normalizedDeviceName === undefined || normalizedDeviceName.length === 0)
+    ) {
+      throw new Error("Device name must not be empty when provided");
+    }
+
+    encodePairingUri({
       serverPublicKey: this.keypair.publicKey,
-      pairingSecret: token.secret,
-      ...(options.accessCode === undefined
+      pairingSecret: "0123456789abcdef0123456789abcdef",
+      ...(normalizedAccessCode === undefined
         ? {}
-        : { accessCode: options.accessCode }),
+        : { accessCode: normalizedAccessCode }),
     });
-    return { token, uri };
+
+    const token = this.peerRegistry.createPairingToken({
+      ttlMs,
+      ...(normalizedDeviceName === undefined
+        ? {}
+        : { deviceName: normalizedDeviceName }),
+      ...(normalizedAccessCode === undefined
+        ? {}
+        : { accessCode: normalizedAccessCode }),
+    });
+    try {
+      const uri = encodePairingUri({
+        serverPublicKey: this.keypair.publicKey,
+        pairingSecret: token.secret,
+        ...(normalizedAccessCode === undefined
+          ? {}
+          : { accessCode: normalizedAccessCode }),
+      });
+      return { token, uri };
+    } catch (error) {
+      this.peerRegistry.cancelPairingToken(token.tokenId);
+      throw error;
+    }
   }
 
   listDevices(
@@ -231,11 +316,19 @@ export class HolepunchP2PServer {
   }
 
   revokeDevice(deviceId: string): PairedDeviceRecord | null {
-    const revoked = this.peerRegistry.revokeDevice(deviceId);
-    if (revoked !== null) {
-      this.disconnectPeerByPublicKeyHex(revoked.peerPublicKeyHex);
+    const existing = this.peerRegistry.getDevice(deviceId);
+    try {
+      const revoked = this.peerRegistry.revokeDevice(deviceId);
+      if (revoked !== null) {
+        this.disconnectPeerByPublicKeyHex(revoked.peerPublicKeyHex);
+      }
+      return revoked;
+    } catch (error) {
+      if (existing !== null) {
+        this.disconnectPeerByPublicKeyHex(existing.peerPublicKeyHex);
+      }
+      throw error;
     }
-    return revoked;
   }
 
   disconnectPeerByPublicKeyHex(peerPublicKeyHex: string): number {
@@ -260,12 +353,18 @@ export class HolepunchP2PServer {
   suspend(): Promise<void> {
     this.powerTransition = this.powerTransition
       .then(async () => {
+        if (this.startPromise !== null) {
+          await this.startPromise.catch(() => {});
+        }
         const dht = this.dht;
         if (this.stopped || this.suspended || !dht) {
           return;
         }
         this.suspended = true;
         await this.persistDhtNodes(dht);
+        if (this.stopped) {
+          return;
+        }
         if (typeof dht.suspend === "function") {
           await dht.suspend();
         }
@@ -282,6 +381,9 @@ export class HolepunchP2PServer {
   resume(): Promise<void> {
     this.powerTransition = this.powerTransition
       .then(async () => {
+        if (this.startPromise !== null) {
+          await this.startPromise.catch(() => {});
+        }
         const dht = this.dht;
         if (this.stopped || !dht) {
           return;
@@ -303,110 +405,136 @@ export class HolepunchP2PServer {
     return this.powerTransition;
   }
 
-  async start(): Promise<void> {
+  start(): Promise<void> {
     if (this.listening || this.stopped) {
-      return;
+      return Promise.resolve();
     }
-    const cachedNodes =
-      this.bootstrap === undefined
-        ? await readCachedDhtNodes(this.dataDir)
-        : [];
-    if (this.stopped) {
-      return;
+    if (this.startPromise !== null) {
+      return this.startPromise;
     }
-    const { default: HyperDHTCtor } = await import("hyperdht");
-    const dhtOptions = {
-      ...(this.bootstrap !== undefined ? { bootstrap: this.bootstrap } : {}),
-      ...(cachedNodes.length > 0 ? { nodes: cachedNodes } : {}),
-    };
-    const dht = new HyperDHTCtor(
-      Object.keys(dhtOptions).length > 0 ? dhtOptions : undefined,
-    );
-    dht.on?.("error", (error) => {
-      this.logger?.warn?.(`HyperDHT error: ${error.message}`);
-    });
 
-    const server = dht.createServer(
-      {
-        reusableSocket: true,
-        ...(this.relayThrough !== null
-          ? { relayThrough: this.relayThrough }
-          : {}),
-        firewall: (remotePublicKey) => this.shouldRejectPeer(remotePublicKey),
-      },
-      (conn) => {
-        this.handleIncomingConnection(conn);
-      },
-    );
-    server.on?.("error", (error) => {
-      this.logger?.warn?.(`HyperDHT server error: ${error.message}`);
-    });
-
-    try {
-      await server.listen({
-        publicKey: Buffer.from(this.keypair.publicKey),
-        secretKey: Buffer.from(this.keypair.secretKey),
+    const pending = (async () => {
+      const cachedNodes =
+        this.bootstrap === undefined
+          ? await readCachedDhtNodes(this.dataDir)
+          : [];
+      if (this.stopped) {
+        return;
+      }
+      const { default: HyperDHTCtor } = await import("hyperdht");
+      if (this.stopped) {
+        return;
+      }
+      const dhtOptions = {
+        ...(this.bootstrap !== undefined ? { bootstrap: this.bootstrap } : {}),
+        ...(this.dhtHost !== undefined ? { host: this.dhtHost } : {}),
+        ...(cachedNodes.length > 0 ? { nodes: cachedNodes } : {}),
+      };
+      const dht = new HyperDHTCtor(
+        Object.keys(dhtOptions).length > 0 ? dhtOptions : undefined,
+      );
+      dht.on?.("error", (error) => {
+        this.logger?.warn?.(`HyperDHT error: ${error.message}`);
       });
-    } catch (error) {
-      await server.close().catch(() => {});
-      await dht.destroy().catch(() => {});
-      throw error;
-    }
 
-    if (this.stopped) {
-      await server.close().catch(() => {});
-      await dht.destroy().catch(() => {});
-      return;
-    }
+      const server = dht.createServer(
+        {
+          reusableSocket: true,
+          ...(this.relayThrough !== null
+            ? { relayThrough: this.relayThrough }
+            : {}),
+          firewall: (remotePublicKey) => this.shouldRejectPeer(remotePublicKey),
+        },
+        (conn) => {
+          this.handleIncomingConnection(conn);
+        },
+      );
+      server.on?.("error", (error) => {
+        this.logger?.warn?.(`HyperDHT server error: ${error.message}`);
+      });
 
-    this.dht = dht;
-    this.server = server;
-    this.listening = true;
-    this.startHeartbeat();
-    this.onStateChange?.();
+      try {
+        await server.listen({
+          publicKey: Buffer.from(this.keypair.publicKey),
+          secretKey: Buffer.from(this.keypair.secretKey),
+        });
+      } catch (error) {
+        await server.close().catch(() => {});
+        await dht.destroy().catch(() => {});
+        throw error;
+      }
 
-    if (this.bootstrap === undefined) {
-      void dht
-        .ready()
-        .then(() => this.persistDhtNodes(dht))
-        .catch(() => {});
-    }
+      if (this.stopped) {
+        await server.close().catch(() => {});
+        await dht.destroy().catch(() => {});
+        return;
+      }
+
+      this.dht = dht;
+      this.server = server;
+      this.listening = true;
+      this.startHeartbeat();
+      this.onStateChange?.();
+
+      if (this.bootstrap === undefined) {
+        void dht
+          .ready()
+          .then(() => this.persistDhtNodes(dht))
+          .catch(() => {});
+      }
+    })().finally(() => {
+      if (this.startPromise === pending) {
+        this.startPromise = null;
+      }
+    });
+
+    this.startPromise = pending;
+    return pending;
   }
 
-  async stop(): Promise<void> {
-    if (this.stopped) {
-      return;
+  stop(): Promise<void> {
+    if (this.stopPromise !== null) {
+      return this.stopPromise;
     }
     this.stopped = true;
     this.listening = false;
-    this.stopHeartbeat();
-    await this.powerTransition.catch(() => {});
 
-    for (const session of Array.from(this.sessions)) {
-      this.terminateSession(session);
-    }
-    this.sessions.clear();
+    const pending = (async () => {
+      this.stopHeartbeat();
+      if (this.startPromise !== null) {
+        await this.startPromise.catch(() => {});
+      }
+      await this.powerTransition.catch(() => {});
 
-    const server = this.server;
-    const dht = this.dht;
-    this.server = null;
-    this.dht = null;
+      for (const session of Array.from(this.sessions)) {
+        this.terminateSession(session);
+      }
+      this.sessions.clear();
 
-    if (dht !== null) {
-      await this.persistDhtNodes(dht);
-    }
+      const server = this.server;
+      const dht = this.dht;
+      this.server = null;
+      this.dht = null;
 
-    await Promise.race([
-      (async () => {
-        await server?.close().catch(() => {});
-        await dht?.destroy().catch(() => {});
-      })(),
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, STOP_TIMEOUT_MS);
-        timer.unref?.();
-      }),
-    ]);
-    this.onStateChange?.();
+      if (dht !== null) {
+        await this.persistDhtNodes(dht);
+      }
+
+      await Promise.race([
+        (async () => {
+          await server?.close().catch(() => {});
+          await dht?.destroy().catch(() => {});
+        })(),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, STOP_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      this.onStateChange?.();
+    })();
+
+    this.stopPromise = pending;
+    return pending;
   }
 
   private async persistDhtNodes(dht: HyperDHT): Promise<void> {
@@ -430,13 +558,18 @@ export class HolepunchP2PServer {
     if (!remotePublicKey || remotePublicKey.byteLength !== 32) {
       return true;
     }
+    const hex = Buffer.from(remotePublicKey).toString("hex");
+    if (this.peerRegistry.isPeerRevoked(remotePublicKey)) {
+      this.onFirewallRejected?.(hex);
+      return true;
+    }
     if (this.peerRegistry.isPeerAllowed(remotePublicKey)) {
       return false;
     }
     if (this.peerRegistry.hasActivePairingWindow()) {
       return false;
     }
-    this.onFirewallRejected?.(Buffer.from(remotePublicKey).toString("hex"));
+    this.onFirewallRejected?.(hex);
     return true;
   }
 
@@ -450,16 +583,22 @@ export class HolepunchP2PServer {
 
     const remoteKeyCopy = Uint8Array.from(remotePublicKey);
     const remotePublicKeyHex = Buffer.from(remoteKeyCopy).toString("hex");
-    const mux = Protomux.from(conn);
 
-    let session!: ActivePeerSession;
+    let session: ActivePeerSession | null = null;
+    const mux = createIsolatedProtomux(conn, () => {
+      if (session !== null) {
+        this.terminateSession(session);
+      } else {
+        conn.destroy();
+      }
+    });
 
     const ctrlChannel = mux.createChannel({
       protocol: CTRL_PROTOCOL,
       unique: true,
-      handshake: c.uint,
+      handshake: safeUintCodec,
       onopen: () => {
-        if (session.closed) {
+        if (session === null || session.closed || session.rejected) {
           return;
         }
         const hints = this.relayAddresses;
@@ -472,10 +611,14 @@ export class HolepunchP2PServer {
         }
       },
       onclose: () => {
-        this.terminateSession(session);
+        if (session !== null) {
+          this.terminateSession(session);
+        }
       },
       ondestroy: () => {
-        this.terminateSession(session);
+        if (session !== null) {
+          this.terminateSession(session);
+        }
       },
     });
 
@@ -490,7 +633,9 @@ export class HolepunchP2PServer {
     ctrlChannel.addMessage({
       encoding: authStringCodec,
       onmessage: (raw) => {
-        this.handleAuthRequest(session, raw);
+        if (session !== null) {
+          this.handleAuthRequest(session, raw);
+        }
       },
     });
     const authResponseMsg = ctrlChannel.addMessage({
@@ -499,27 +644,41 @@ export class HolepunchP2PServer {
     const pingMsg = ctrlChannel.addMessage({
       encoding: pingCodec,
       onmessage: (payload) => {
+        if (
+          session === null ||
+          session.closed ||
+          session.rejected ||
+          !session.authenticated
+        ) {
+          return;
+        }
         session.missedHeartbeats = 0;
-        if (!session.closed) {
-          try {
-            session.pongMsg.send(payload);
-          } catch {
-            return;
-          }
+        if (
+          readP2PStreamBufferedBytes(session.conn, session.mux) >=
+          MAX_CTRL_BUFFERED_BYTES
+        ) {
+          return;
+        }
+        try {
+          session.pongMsg.send(payload);
+        } catch {
+          this.terminateSession(session);
         }
       },
     });
     const pongMsg = ctrlChannel.addMessage({
       encoding: pingCodec,
       onmessage: () => {
-        session.missedHeartbeats = 0;
+        if (session !== null && session.authenticated && !session.closed) {
+          session.missedHeartbeats = 0;
+        }
       },
     });
     const relayHintsMsg = ctrlChannel.addMessage({
       encoding: createRelayHintsCodec(),
     });
 
-    session = {
+    const createdSession: ActivePeerSession = {
       id: `sess_${randomBytes(6).toString("hex")}`,
       conn,
       mux,
@@ -531,6 +690,8 @@ export class HolepunchP2PServer {
       remotePublicKey: remoteKeyCopy,
       remotePublicKeyHex,
       authenticated: false,
+      rejected: false,
+      preAuthDeadlineMs: performance.now() + this.preAuthTimeoutMs,
       deviceId: null,
       tcpMux: null,
       preAuthTimer: null,
@@ -538,28 +699,90 @@ export class HolepunchP2PServer {
       missedHeartbeats: 0,
       closed: false,
     };
+    session = createdSession;
 
-    session.preAuthTimer = setTimeout(() => {
-      if (!session.authenticated && !session.closed) {
-        this.rejectAndCloseSession(session, {
+    mux.pair({ protocol: TCP_MUX_PROTOCOL }, () => {
+      if (
+        createdSession.closed ||
+        createdSession.rejected ||
+        !createdSession.authenticated
+      ) {
+        this.terminateSession(createdSession);
+        return;
+      }
+      if (createdSession.tcpMux !== null) {
+        return;
+      }
+      createdSession.tcpMux = new TcpMultiplexer({
+        mux: createdSession.mux,
+        stream: createdSession.conn,
+        ...(this.maxConcurrentStreamsPerPeer === undefined
+          ? {}
+          : { maxConcurrentStreams: this.maxConcurrentStreamsPerPeer }),
+        ...(this.maxStreamWritableBytes === undefined
+          ? {}
+          : { maxStreamWritableBytes: this.maxStreamWritableBytes }),
+        ...(this.maxTotalWritableBytes === undefined
+          ? {}
+          : { maxTotalWritableBytes: this.maxTotalWritableBytes }),
+        ...(this.maxTransportBufferedBytes === undefined
+          ? {}
+          : { maxTransportBufferedBytes: this.maxTransportBufferedBytes }),
+        ...(this.highWaterMarkBytes === undefined
+          ? {}
+          : { highWaterMarkBytes: this.highWaterMarkBytes }),
+        ...(this.lowWaterMarkBytes === undefined
+          ? {}
+          : { lowWaterMarkBytes: this.lowWaterMarkBytes }),
+        onIncomingOpen: () =>
+          net.connect({
+            port: this.targetPort,
+            host: this.targetHost,
+            allowHalfOpen: true,
+          }),
+        onActivity: () => {
+          createdSession.missedHeartbeats = 0;
+        },
+        onClose: () => {
+          this.terminateSession(createdSession);
+        },
+      });
+      createdSession.tcpMux.open();
+    });
+
+    createdSession.preAuthTimer = setTimeout(() => {
+      if (
+        !createdSession.authenticated &&
+        !createdSession.closed &&
+        !createdSession.rejected
+      ) {
+        this.rejectAndCloseSession(createdSession, {
           ok: false,
           code: "pre_auth_timeout",
           error: "Authentication timed out",
         });
       }
     }, this.preAuthTimeoutMs);
-    session.preAuthTimer.unref?.();
+    createdSession.preAuthTimer.unref?.();
 
-    this.sessions.add(session);
+    this.sessions.add(createdSession);
     conn.on("close", () => {
-      this.terminateSession(session);
+      this.terminateSession(createdSession);
     });
 
     ctrlChannel.open(PROTOCOL_VERSION);
   }
 
   private handleAuthRequest(session: ActivePeerSession, raw: string): void {
-    if (session.closed || session.authenticated) {
+    if (session.closed || session.authenticated || session.rejected) {
+      return;
+    }
+    if (performance.now() >= session.preAuthDeadlineMs) {
+      this.rejectAndCloseSession(session, {
+        ok: false,
+        code: "pre_auth_timeout",
+        error: "Authentication timed out",
+      });
       return;
     }
     const request = parseAuthRequest(raw);
@@ -610,32 +833,6 @@ export class HolepunchP2PServer {
     session.deviceId = device.deviceId;
     session.missedHeartbeats = 0;
 
-    session.mux.pair({ protocol: TCP_MUX_PROTOCOL }, () => {
-      if (session.closed || !session.authenticated || session.tcpMux !== null) {
-        return;
-      }
-      session.tcpMux = new TcpMultiplexer({
-        mux: session.mux,
-        stream: session.conn,
-        ...(this.maxConcurrentStreamsPerPeer === undefined
-          ? {}
-          : { maxConcurrentStreams: this.maxConcurrentStreamsPerPeer }),
-        onIncomingOpen: () =>
-          net.connect({
-            port: this.targetPort,
-            host: this.targetHost,
-            allowHalfOpen: true,
-          }),
-        onActivity: () => {
-          session.missedHeartbeats = 0;
-        },
-        onClose: () => {
-          this.terminateSession(session);
-        },
-      });
-      session.tcpMux.open();
-    });
-
     try {
       session.authResponseMsg.send(
         JSON.stringify({
@@ -656,9 +853,10 @@ export class HolepunchP2PServer {
     session: ActivePeerSession,
     response: CtrlAuthResponse,
   ): void {
-    if (session.closed) {
+    if (session.closed || session.rejected) {
       return;
     }
+    session.rejected = true;
     if (session.preAuthTimer !== null) {
       clearTimeout(session.preAuthTimer);
       session.preAuthTimer = null;
@@ -686,6 +884,7 @@ export class HolepunchP2PServer {
       return;
     }
     session.closed = true;
+    session.rejected = true;
     if (session.preAuthTimer !== null) {
       clearTimeout(session.preAuthTimer);
       session.preAuthTimer = null;

@@ -1,8 +1,12 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { encodePublicKeyBase64Url } from "./pairing-uri.js";
 import {
+  encodePublicKeyBase64Url,
+  isValidEd25519PublicKey,
+} from "./pairing-uri.js";
+import {
+  getErrnoCode,
   hardenExistingSecureFile,
   isUnreadableError,
   writeSecureJsonFile,
@@ -36,7 +40,12 @@ export type RedeemPairingTokenResult =
   | { ok: true; device: PairedDeviceRecord }
   | {
       ok: false;
-      code: "invalid_token" | "token_expired" | "invalid_peer_key";
+      code:
+        | "invalid_token"
+        | "token_expired"
+        | "invalid_peer_key"
+        | "peer_revoked"
+        | "persistence_failed";
       error: string;
     };
 
@@ -79,6 +88,9 @@ function parseDeviceRecord(raw: unknown): PairedDeviceRecord | null {
   const pubBytes = Uint8Array.from(
     Buffer.from(candidate.peerPublicKeyHex, "hex"),
   );
+  if (!isValidEd25519PublicKey(pubBytes)) {
+    return null;
+  }
   const peerPublicKeyB64Url = encodePublicKeyBase64Url(pubBytes);
   return {
     deviceId: candidate.deviceId,
@@ -120,33 +132,31 @@ export class PeerRegistry {
   }
 
   private loadFromDisk(): void {
-    if (!existsSync(this.filePath)) {
-      return;
-    }
+    let fd: number;
     try {
-      if (statSync(this.filePath).size > MAX_REGISTRY_FILE_BYTES) {
+      fd = openSync(this.filePath, "r");
+    } catch (error) {
+      if (getErrnoCode(error) === "ENOENT") {
+        return;
+      }
+      throw new Error(
+        `Cannot read peer registry at ${this.filePath}; refusing to reset paired peers`,
+        { cause: error },
+      );
+    }
+
+    let rawText: string;
+    try {
+      const stats = fstatSync(fd);
+      if (!stats.isFile()) {
+        throw new Error(`Peer registry path ${this.filePath} is not a file`);
+      }
+      if (stats.size > MAX_REGISTRY_FILE_BYTES) {
         throw new Error(
           `Peer registry file at ${this.filePath} exceeds size limit`,
         );
       }
-      const parsed = JSON.parse(
-        readFileSync(this.filePath, "utf8"),
-      ) as Partial<PersistedPeerRegistryFile>;
-      hardenExistingSecureFile(this.filePath);
-      if (parsed.v !== REGISTRY_VERSION || !Array.isArray(parsed.devices)) {
-        throw new Error(`Invalid peer registry format at ${this.filePath}`);
-      }
-      for (const rawDevice of parsed.devices) {
-        const device = parseDeviceRecord(rawDevice);
-        if (device === null) {
-          continue;
-        }
-        this.devicesById.set(device.deviceId, device);
-        this.deviceIdByPublicKeyHex.set(
-          device.peerPublicKeyHex,
-          device.deviceId,
-        );
-      }
+      rawText = readFileSync(fd, "utf8");
     } catch (error) {
       if (isUnreadableError(error)) {
         throw new Error(
@@ -155,15 +165,35 @@ export class PeerRegistry {
         );
       }
       throw error;
+    } finally {
+      closeSync(fd);
+    }
+
+    hardenExistingSecureFile(this.filePath);
+    const parsed = JSON.parse(rawText) as Partial<PersistedPeerRegistryFile>;
+    if (parsed.v !== REGISTRY_VERSION || !Array.isArray(parsed.devices)) {
+      throw new Error(`Invalid peer registry format at ${this.filePath}`);
+    }
+    for (const rawDevice of parsed.devices) {
+      const device = parseDeviceRecord(rawDevice);
+      if (device === null) {
+        continue;
+      }
+      this.devicesById.set(device.deviceId, device);
+      this.deviceIdByPublicKeyHex.set(device.peerPublicKeyHex, device.deviceId);
     }
   }
 
-  private persist(): void {
+  private persistDevices(devices: readonly PairedDeviceRecord[]): void {
     const payload: PersistedPeerRegistryFile = {
       v: REGISTRY_VERSION,
-      devices: Array.from(this.devicesById.values(), cloneDevice),
+      devices: devices.map(cloneDevice),
     };
     writeSecureJsonFile(this.filePath, payload);
+  }
+
+  private persist(): void {
+    this.persistDevices(Array.from(this.devicesById.values()));
   }
 
   createPairingToken(
@@ -192,6 +222,14 @@ export class PeerRegistry {
     this.tokensById.set(token.tokenId, token);
     this.onChange?.();
     return { ...token };
+  }
+
+  cancelPairingToken(tokenId: string): boolean {
+    const deleted = this.tokensById.delete(tokenId);
+    if (deleted) {
+      this.onChange?.();
+    }
+    return deleted;
   }
 
   pruneExpiredTokens(): number {
@@ -239,6 +277,19 @@ export class PeerRegistry {
     return cloneDevice(device);
   }
 
+  isPeerRevoked(remotePublicKey: Uint8Array): boolean {
+    if (remotePublicKey.byteLength !== 32) {
+      return false;
+    }
+    const hex = Buffer.from(remotePublicKey).toString("hex");
+    const deviceId = this.deviceIdByPublicKeyHex.get(hex);
+    if (deviceId === undefined) {
+      return false;
+    }
+    const device = this.devicesById.get(deviceId);
+    return device !== undefined && device.revokedAt !== null;
+  }
+
   isPeerAllowed(remotePublicKey: Uint8Array): boolean {
     return this.getActiveDeviceByPublicKey(remotePublicKey) !== null;
   }
@@ -247,12 +298,32 @@ export class PeerRegistry {
     secret: string,
     remotePublicKey: Uint8Array,
     deviceName?: string,
+    options: { allowRevokedKey?: boolean } = {},
   ): RedeemPairingTokenResult {
-    if (remotePublicKey.byteLength !== 32) {
+    if (
+      remotePublicKey.byteLength !== 32 ||
+      !isValidEd25519PublicKey(remotePublicKey)
+    ) {
       return {
         ok: false,
         code: "invalid_peer_key",
-        error: "Remote Noise public key must be 32 bytes",
+        error: "Remote Noise public key must be a valid 32-byte Ed25519 key",
+      };
+    }
+
+    const peerPublicKeyHex = Buffer.from(remotePublicKey).toString("hex");
+    const existingId = this.deviceIdByPublicKeyHex.get(peerPublicKeyHex);
+    const existing =
+      existingId !== undefined ? this.devicesById.get(existingId) : undefined;
+    if (
+      existing !== undefined &&
+      existing.revokedAt !== null &&
+      options.allowRevokedKey !== true
+    ) {
+      return {
+        ok: false,
+        code: "peer_revoked",
+        error: "Peer key has been revoked and requires explicit re-approval",
       };
     }
 
@@ -271,9 +342,9 @@ export class PeerRegistry {
       };
     }
 
-    this.tokensById.delete(matchedToken.tokenId);
     const current = this.now();
     if (matchedToken.expiresAt <= current) {
+      this.tokensById.delete(matchedToken.tokenId);
       this.onChange?.();
       return {
         ok: false,
@@ -282,40 +353,49 @@ export class PeerRegistry {
       };
     }
 
-    const peerPublicKeyHex = Buffer.from(remotePublicKey).toString("hex");
     const peerPublicKeyB64Url = encodePublicKeyBase64Url(remotePublicKey);
     const resolvedName =
       deviceName?.trim() || matchedToken.defaultDeviceName || "Mobile device";
 
-    const existingId = this.deviceIdByPublicKeyHex.get(peerPublicKeyHex);
-    let record: PairedDeviceRecord;
-    if (existingId !== undefined) {
-      const existing = this.devicesById.get(existingId);
-      record = {
-        deviceId: existingId,
-        name:
-          deviceName?.trim() ||
-          existing?.name ||
-          matchedToken.defaultDeviceName,
-        peerPublicKeyHex,
-        peerPublicKeyB64Url,
-        pairedAt: current,
-        revokedAt: null,
-      };
-    } else {
-      record = {
-        deviceId: `p2p_${randomBytes(8).toString("hex")}`,
-        name: resolvedName,
-        peerPublicKeyHex,
-        peerPublicKeyB64Url,
-        pairedAt: current,
-        revokedAt: null,
+    const record: PairedDeviceRecord =
+      existingId !== undefined
+        ? {
+            deviceId: existingId,
+            name:
+              deviceName?.trim() ||
+              existing?.name ||
+              matchedToken.defaultDeviceName,
+            peerPublicKeyHex,
+            peerPublicKeyB64Url,
+            pairedAt: current,
+            revokedAt: null,
+          }
+        : {
+            deviceId: `p2p_${randomBytes(8).toString("hex")}`,
+            name: resolvedName,
+            peerPublicKeyHex,
+            peerPublicKeyB64Url,
+            pairedAt: current,
+            revokedAt: null,
+          };
+
+    const nextDevices = Array.from(this.devicesById.values()).filter(
+      (entry) => entry.deviceId !== record.deviceId,
+    );
+    nextDevices.push(record);
+    try {
+      this.persistDevices(nextDevices);
+    } catch {
+      return {
+        ok: false,
+        code: "persistence_failed",
+        error: "Failed to persist paired device record",
       };
     }
 
+    this.tokensById.delete(matchedToken.tokenId);
     this.devicesById.set(record.deviceId, record);
     this.deviceIdByPublicKeyHex.set(peerPublicKeyHex, record.deviceId);
-    this.persist();
     this.onChange?.();
     return { ok: true, device: cloneDevice(record) };
   }
@@ -344,12 +424,42 @@ export class PeerRegistry {
     if (!existing) {
       return null;
     }
-    if (existing.revokedAt === null) {
+    const wasRevoked = existing.revokedAt !== null;
+    if (!wasRevoked) {
       existing.revokedAt = this.now();
+    }
+    const snapshot = cloneDevice(existing);
+    this.onRevoke?.(snapshot);
+    try {
       this.persist();
-      this.onRevoke?.(cloneDevice(existing));
+    } catch (error) {
+      this.onChange?.();
+      throw error;
+    }
+    if (!wasRevoked) {
       this.onChange?.();
     }
-    return cloneDevice(existing);
+    return snapshot;
+  }
+
+  reapproveDevice(deviceId: string): PairedDeviceRecord | null {
+    const existing = this.devicesById.get(deviceId);
+    if (!existing) {
+      return null;
+    }
+    if (existing.revokedAt === null) {
+      return cloneDevice(existing);
+    }
+    const updated: PairedDeviceRecord = {
+      ...existing,
+      revokedAt: null,
+    };
+    const nextDevices = Array.from(this.devicesById.values()).map((entry) =>
+      entry.deviceId === deviceId ? updated : entry,
+    );
+    this.persistDevices(nextDevices);
+    this.devicesById.set(deviceId, updated);
+    this.onChange?.();
+    return cloneDevice(updated);
   }
 }

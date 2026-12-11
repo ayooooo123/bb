@@ -3,22 +3,29 @@ import net, {
   type Server as NetServer,
   type Socket,
 } from "node:net";
-import * as c from "compact-encoding";
 import type HyperDHT from "hyperdht";
 import type { HyperDHTStream } from "hyperdht";
-import Protomux, { type ProtomuxChannel } from "protomux";
+import type Protomux from "protomux";
+import type { ProtomuxChannel } from "protomux";
 import type { DhtNodeAddress } from "./dht-cache.js";
 import { loadOrCreateP2PKeypair, type P2PKeypair } from "./keypair.js";
-import { decodePublicKeyBase64Url } from "./pairing-uri.js";
 import {
+  assertValidEd25519PublicKey,
+  decodePublicKeyBase64Url,
+} from "./pairing-uri.js";
+import {
+  assertLoopbackIpv4Host,
   createBoundedBufferCodec,
   createBoundedStringCodec,
+  createIsolatedProtomux,
   createRelayHintsCodec,
   CTRL_PROTOCOL,
+  LOOPBACK_IPV4_HOST,
   MAX_CTRL_JSON_BYTES,
   MAX_PING_BYTES,
   parseAuthResponse,
   PROTOCOL_VERSION,
+  safeUintCodec,
   type CtrlAuthRequest,
 } from "./protocol.js";
 import { TcpMultiplexer } from "./tcp-mux.js";
@@ -43,26 +50,35 @@ export interface HolepunchP2PClientOptions {
   deviceName?: string;
   localPort?: number;
   localHost?: string;
+  dhtHost?: string;
   bootstrap?: readonly string[];
   relayAddresses?: readonly DhtNodeAddress[];
   relayThrough?: Uint8Array | null;
   connectTimeoutMs?: number;
   maxConcurrentStreams?: number;
+  maxStreamWritableBytes?: number;
+  maxTotalWritableBytes?: number;
+  maxTransportBufferedBytes?: number;
+  highWaterMarkBytes?: number;
+  lowWaterMarkBytes?: number;
   onRelayHints?: (hints: readonly DhtNodeAddress[]) => void;
   onClose?: () => void;
 }
 
+export interface HolepunchP2PConnectResult {
+  deviceId: string;
+  localPort: number;
+  localBaseUrl: string;
+}
+
 function resolveServerPublicKey(input: Uint8Array | string): Uint8Array {
   if (input instanceof Uint8Array) {
-    if (input.byteLength !== 32) {
-      throw new Error(
-        `Expected 32-byte server public key, received ${input.byteLength} bytes`,
-      );
-    }
-    return Uint8Array.from(input);
+    return assertValidEd25519PublicKey(input);
   }
   if (/^[0-9a-fA-F]{64}$/u.test(input)) {
-    return Uint8Array.from(Buffer.from(input, "hex"));
+    return assertValidEd25519PublicKey(
+      Uint8Array.from(Buffer.from(input, "hex")),
+    );
   }
   return decodePublicKeyBase64Url(input);
 }
@@ -74,12 +90,18 @@ export class HolepunchP2PClient {
   private readonly pairingSecret: string | undefined;
   private readonly deviceName: string | undefined;
   private readonly requestedLocalPort: number;
-  private readonly localHost: string;
+  private readonly localHost: typeof LOOPBACK_IPV4_HOST;
+  private readonly dhtHost: typeof LOOPBACK_IPV4_HOST | undefined;
   private readonly bootstrap: readonly string[] | undefined;
   private readonly relayAddresses: readonly DhtNodeAddress[] | undefined;
   private readonly relayThrough: Uint8Array | null | undefined;
   private readonly connectTimeoutMs: number;
   private readonly maxConcurrentStreams: number | undefined;
+  private readonly maxStreamWritableBytes: number | undefined;
+  private readonly maxTotalWritableBytes: number | undefined;
+  private readonly maxTransportBufferedBytes: number | undefined;
+  private readonly highWaterMarkBytes: number | undefined;
+  private readonly lowWaterMarkBytes: number | undefined;
   private readonly onRelayHints:
     | ((hints: readonly DhtNodeAddress[]) => void)
     | undefined;
@@ -95,6 +117,8 @@ export class HolepunchP2PClient {
   private authenticatedDeviceId: string | null = null;
   private receivedRelayHints: DhtNodeAddress[] = [];
   private closed = false;
+  private connectPromise: Promise<HolepunchP2PConnectResult> | null = null;
+  private closePromise: Promise<void> | null = null;
 
   constructor(options: HolepunchP2PClientOptions) {
     this.serverPublicKey = resolveServerPublicKey(options.serverPublicKey);
@@ -103,13 +127,25 @@ export class HolepunchP2PClient {
     this.pairingSecret = options.pairingSecret;
     this.deviceName = options.deviceName;
     this.requestedLocalPort = options.localPort ?? 0;
-    this.localHost = options.localHost ?? "127.0.0.1";
+    this.localHost = assertLoopbackIpv4Host(
+      options.localHost ?? LOOPBACK_IPV4_HOST,
+      "HolepunchP2PClient localHost",
+    );
+    this.dhtHost =
+      options.dhtHost === undefined
+        ? undefined
+        : assertLoopbackIpv4Host(options.dhtHost, "HolepunchP2PClient dhtHost");
     this.bootstrap = options.bootstrap;
     this.relayAddresses = options.relayAddresses;
     this.relayThrough = options.relayThrough;
     this.connectTimeoutMs =
       options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.maxConcurrentStreams = options.maxConcurrentStreams;
+    this.maxStreamWritableBytes = options.maxStreamWritableBytes;
+    this.maxTotalWritableBytes = options.maxTotalWritableBytes;
+    this.maxTransportBufferedBytes = options.maxTransportBufferedBytes;
+    this.highWaterMarkBytes = options.highWaterMarkBytes;
+    this.lowWaterMarkBytes = options.lowWaterMarkBytes;
     this.onRelayHints = options.onRelayHints;
     this.onClose = options.onClose;
   }
@@ -141,15 +177,31 @@ export class HolepunchP2PClient {
     );
   }
 
-  async connect(): Promise<{
-    deviceId: string;
-    localPort: number;
-    localBaseUrl: string;
-  }> {
+  connect(): Promise<HolepunchP2PConnectResult> {
     if (this.closed) {
-      throw new Error("HolepunchP2PClient has already been closed");
+      return Promise.reject(
+        new Error("HolepunchP2PClient has already been closed"),
+      );
     }
+    if (this.connectPromise !== null) {
+      return this.connectPromise;
+    }
+
+    const pending = this.connectInternal().finally(() => {
+      if (this.connectPromise === pending) {
+        this.connectPromise = null;
+      }
+    });
+    this.connectPromise = pending;
+    return pending;
+  }
+
+  private async connectInternal(): Promise<HolepunchP2PConnectResult> {
     const { default: HyperDHTCtor } = await import("hyperdht");
+    if (this.closed) {
+      throw new Error("Client closed before DHT startup");
+    }
+
     const effectiveKeypair =
       this.keypair ??
       (this.dataDir !== undefined
@@ -162,6 +214,7 @@ export class HolepunchP2PClient {
     const dhtOptions = {
       ephemeral: true,
       ...(this.bootstrap !== undefined ? { bootstrap: this.bootstrap } : {}),
+      ...(this.dhtHost !== undefined ? { host: this.dhtHost } : {}),
     };
     const dht = new HyperDHTCtor(dhtOptions);
     dht.on?.("error", () => {});
@@ -191,10 +244,16 @@ export class HolepunchP2PClient {
           secretKey: Buffer.from(effectiveKeypair.secretKey),
         },
       });
+      conn.on("error", () => {});
       this.conn = conn;
 
-      const mux = Protomux.from(conn);
+      const mux = createIsolatedProtomux(conn, () => {
+        void this.close();
+      });
       const deviceId = await this.performControlAuth(conn, mux);
+      if (this.closed) {
+        throw new Error("Client closed during control authentication");
+      }
       this.authenticatedDeviceId = deviceId;
 
       const tcpMux = new TcpMultiplexer({
@@ -203,6 +262,21 @@ export class HolepunchP2PClient {
         ...(this.maxConcurrentStreams === undefined
           ? {}
           : { maxConcurrentStreams: this.maxConcurrentStreams }),
+        ...(this.maxStreamWritableBytes === undefined
+          ? {}
+          : { maxStreamWritableBytes: this.maxStreamWritableBytes }),
+        ...(this.maxTotalWritableBytes === undefined
+          ? {}
+          : { maxTotalWritableBytes: this.maxTotalWritableBytes }),
+        ...(this.maxTransportBufferedBytes === undefined
+          ? {}
+          : { maxTransportBufferedBytes: this.maxTransportBufferedBytes }),
+        ...(this.highWaterMarkBytes === undefined
+          ? {}
+          : { highWaterMarkBytes: this.highWaterMarkBytes }),
+        ...(this.lowWaterMarkBytes === undefined
+          ? {}
+          : { lowWaterMarkBytes: this.lowWaterMarkBytes }),
         onClose: () => {
           void this.close();
         },
@@ -213,8 +287,14 @@ export class HolepunchP2PClient {
         tcpMux.whenOpen(),
         "TCP multiplexer channel open",
       );
+      if (this.closed) {
+        throw new Error("Client closed during TCP multiplexer open");
+      }
 
       const localPort = await this.startLocalProxyServer(tcpMux);
+      if (this.closed) {
+        throw new Error("Client closed while starting local proxy");
+      }
       this.boundPort = localPort;
       return {
         deviceId,
@@ -227,47 +307,53 @@ export class HolepunchP2PClient {
     }
   }
 
-  async close(): Promise<void> {
-    if (this.closed) {
-      return;
+  close(): Promise<void> {
+    if (this.closePromise !== null) {
+      return this.closePromise;
     }
     this.closed = true;
-    const localServer = this.localServer;
-    const tcpMux = this.tcpMux;
-    const ctrlChannel = this.ctrlChannel;
-    const conn = this.conn;
-    const dht = this.dht;
-    this.localServer = null;
-    this.tcpMux = null;
-    this.ctrlChannel = null;
-    this.conn = null;
-    this.dht = null;
-    this.boundPort = null;
 
-    tcpMux?.close();
-    for (const socket of Array.from(this.localSockets)) {
-      socket.destroy();
-    }
-    this.localSockets.clear();
-    if (localServer !== null) {
-      await new Promise<void>((resolve) => {
-        localServer.close(() => resolve());
-      });
-    }
-    try {
-      ctrlChannel?.close();
-    } catch {
-      void 0;
-    }
-    try {
-      conn?.destroy();
-    } catch {
-      void 0;
-    }
-    if (dht !== null) {
-      await dht.destroy().catch(() => {});
-    }
-    this.onClose?.();
+    const pending = (async () => {
+      const localServer = this.localServer;
+      const tcpMux = this.tcpMux;
+      const ctrlChannel = this.ctrlChannel;
+      const conn = this.conn;
+      const dht = this.dht;
+      this.localServer = null;
+      this.tcpMux = null;
+      this.ctrlChannel = null;
+      this.conn = null;
+      this.dht = null;
+      this.boundPort = null;
+
+      tcpMux?.close();
+      for (const socket of Array.from(this.localSockets)) {
+        socket.destroy();
+      }
+      this.localSockets.clear();
+      if (localServer !== null) {
+        await new Promise<void>((resolve) => {
+          localServer.close(() => resolve());
+        });
+      }
+      try {
+        ctrlChannel?.close();
+      } catch {
+        void 0;
+      }
+      try {
+        conn?.destroy();
+      } catch {
+        void 0;
+      }
+      if (dht !== null) {
+        await dht.destroy().catch(() => {});
+      }
+      this.onClose?.();
+    })();
+
+    this.closePromise = pending;
+    return pending;
   }
 
   private performControlAuth(
@@ -310,8 +396,12 @@ export class HolepunchP2PClient {
         const ctrlChannel = mux.createChannel({
           protocol: CTRL_PROTOCOL,
           unique: true,
-          handshake: c.uint,
+          handshake: safeUintCodec,
           onopen: () => {
+            if (this.closed) {
+              finishReject(new Error("Client closed before control open"));
+              return;
+            }
             const payload: CtrlAuthRequest = {
               ...(this.pairingSecret === undefined
                 ? {}
@@ -402,7 +492,15 @@ export class HolepunchP2PClient {
 
   private startLocalProxyServer(tcpMux: TcpMultiplexer): Promise<number> {
     return new Promise<number>((resolve, reject) => {
+      if (this.closed) {
+        reject(new Error("Client closed before starting local proxy"));
+        return;
+      }
       const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+        if (this.closed) {
+          socket.destroy();
+          return;
+        }
         this.localSockets.add(socket);
         socket.once("close", () => {
           this.localSockets.delete(socket);
@@ -411,12 +509,24 @@ export class HolepunchP2PClient {
       });
       this.localServer = server;
       const onListenError = (error: Error): void => {
+        if (this.localServer === server) {
+          this.localServer = null;
+        }
         reject(error);
       };
       server.once("error", onListenError);
       server.listen(this.requestedLocalPort, this.localHost, () => {
         server.off("error", onListenError);
         server.on("error", () => {});
+        if (this.closed) {
+          if (this.localServer === server) {
+            this.localServer = null;
+          }
+          server.close(() => {
+            reject(new Error("Client closed while local proxy was binding"));
+          });
+          return;
+        }
         const address = server.address() as AddressInfo | null;
         if (address === null) {
           reject(new Error("Local TCP proxy failed to resolve bound port"));

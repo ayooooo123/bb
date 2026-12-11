@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
+  mkdirSync,
   mkdtempSync,
   rmSync,
   statSync,
@@ -10,12 +11,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertLoopbackIpv4Host,
+  assertValidEd25519PublicKey,
   decodePairingUri,
   decodePublicKeyBase64Url,
   deriveEd25519KeypairFromSeed,
   DHT_NODES_CACHE_FILENAME,
   encodePairingUri,
   encodePublicKeyBase64Url,
+  HolepunchP2PClient,
+  HolepunchP2PServer,
+  isValidEd25519PublicKey,
   loadOrCreateP2PKeypair,
   MAX_CACHED_DHT_NODES,
   P2P_KEYPAIR_FILENAME,
@@ -41,7 +47,17 @@ afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     try {
+      chmodSync(dir, 0o700);
+    } catch {
+      void 0;
+    }
+    try {
       chmodSync(join(dir, P2P_KEYPAIR_FILENAME), 0o600);
+    } catch {
+      void 0;
+    }
+    try {
+      chmodSync(join(dir, PEER_REGISTRY_FILENAME), 0o600);
     } catch {
       void 0;
     }
@@ -70,11 +86,15 @@ describe("keypair persistence", () => {
     expect(loadOrCreateP2PKeypair(dir).publicKeyHex).toBe(rotated.publicKeyHex);
   });
 
-  it("refuses to regenerate on unreadable or corrupted keypair files", () => {
+  it("refuses to regenerate on corrupted, non-regular, or unreadable keypair files", () => {
     const dir = createTempDir();
     const keypairPath = join(dir, P2P_KEYPAIR_FILENAME);
     writeFileSync(keypairPath, "{not-json", { mode: 0o600 });
     expect(() => loadOrCreateP2PKeypair(dir)).toThrow();
+
+    const dirIsDir = createTempDir();
+    mkdirSync(join(dirIsDir, P2P_KEYPAIR_FILENAME));
+    expect(() => loadOrCreateP2PKeypair(dirIsDir)).toThrow();
 
     if (process.platform !== "win32" && process.getuid?.() !== 0) {
       const dir2 = createTempDir();
@@ -92,7 +112,7 @@ describe("keypair persistence", () => {
   });
 });
 
-describe("pairing URI codec", () => {
+describe("pairing URI codec & Ed25519 point validation", () => {
   it("encodes and decodes bb-p2p:// URIs preserving case-sensitive base64url keys", () => {
     const keypair = deriveEd25519KeypairFromSeed(
       Uint8Array.from(randomBytes(32)),
@@ -119,8 +139,11 @@ describe("pairing URI codec", () => {
     expect(decodedNoCode.accessCode).toBeUndefined();
   });
 
-  it("rejects malformed URIs and non-canonical 32-byte keys", () => {
-    const validKey = encodePublicKeyBase64Url(Uint8Array.from(randomBytes(32)));
+  it("rejects malformed URIs, non-canonical base64url, small-order, and off-curve Ed25519 points", () => {
+    const validKeypair = deriveEd25519KeypairFromSeed(
+      Uint8Array.from(randomBytes(32)),
+    );
+    const validKey = encodePublicKeyBase64Url(validKeypair.publicKey);
     const secret = randomBytes(24).toString("base64url");
 
     expect(() => decodePairingUri(`https://${validKey}?p=${secret}`)).toThrow();
@@ -136,11 +159,82 @@ describe("pairing URI codec", () => {
     expect(() =>
       decodePublicKeyBase64Url(`${validKey.slice(0, 42)}B`),
     ).toThrow();
+
+    const zeroKey = new Uint8Array(32);
+    expect(isValidEd25519PublicKey(zeroKey)).toBe(false);
+    expect(() => assertValidEd25519PublicKey(zeroKey)).toThrow(
+      /Invalid Ed25519/u,
+    );
+    expect(() =>
+      decodePairingUri(
+        `bb-p2p://${Buffer.from(zeroKey).toString("base64url")}?p=${secret}`,
+      ),
+    ).toThrow(/Invalid Ed25519/u);
+
+    const nonCanonicalY = new Uint8Array(32).fill(0xff);
+    nonCanonicalY[31] = 0x7f;
+    expect(isValidEd25519PublicKey(nonCanonicalY)).toBe(false);
+
+    const offCurve = new Uint8Array(32);
+    offCurve[0] = 0x02;
+    expect(isValidEd25519PublicKey(offCurve)).toBe(false);
+    expect(() =>
+      decodePublicKeyBase64Url(Buffer.from(offCurve).toString("base64url")),
+    ).toThrow(/Invalid Ed25519/u);
+  });
+});
+
+describe("strict literal 127.0.0.1 loopback guards & offer pre-validation", () => {
+  it("rejects non-127.0.0.1 host overrides on server and client", () => {
+    const dir = createTempDir();
+    const keypair = deriveEd25519KeypairFromSeed(
+      Uint8Array.from(randomBytes(32)),
+    );
+
+    expect(assertLoopbackIpv4Host("127.0.0.1", "test")).toBe("127.0.0.1");
+    for (const badHost of ["0.0.0.0", "localhost", "::1", "127.0.0.2"]) {
+      expect(() => assertLoopbackIpv4Host(badHost, "test")).toThrow(
+        /127\.0\.0\.1/u,
+      );
+      expect(
+        () =>
+          new HolepunchP2PServer({
+            dataDir: dir,
+            targetPort: 38886,
+            targetHost: badHost,
+          }),
+      ).toThrow(/127\.0\.0\.1/u);
+      expect(
+        () =>
+          new HolepunchP2PClient({
+            serverPublicKey: keypair.publicKey,
+            localHost: badHost,
+          }),
+      ).toThrow(/127\.0\.0\.1/u);
+    }
+  });
+
+  it("validates pairing offer arguments before opening a pairing window", () => {
+    const dir = createTempDir();
+    const server = new HolepunchP2PServer({
+      dataDir: dir,
+      targetPort: 38886,
+    });
+
+    expect(() => server.createPairingOffer({ accessCode: "   " })).toThrow(
+      /Access code/u,
+    );
+    expect(() => server.createPairingOffer({ deviceName: "   " })).toThrow(
+      /Device name/u,
+    );
+    expect(() => server.createPairingOffer({ ttlMs: 0 })).toThrow(/TTL/u);
+    expect(server.registry.hasActivePairingWindow()).toBe(false);
+    expect(server.registry.activePairingTokenCount()).toBe(0);
   });
 });
 
 describe("DHT bootstrap cache", () => {
-  it("persists up to 64 unique valid nodes atomically and parses relayThrough keys", async () => {
+  it("persists up to 64 unique valid nodes atomically across concurrent writes and parses relayThrough keys", async () => {
     const dir = createTempDir();
     const candidates = Array.from({ length: 80 }, (_, index) => ({
       host: `127.0.0.${(index % 200) + 1}`,
@@ -150,10 +244,19 @@ describe("DHT bootstrap cache", () => {
     candidates.push({ host: "", port: 1234 });
     candidates.push({ host: "127.0.0.1", port: 0 });
 
-    await writeCachedDhtNodes(dir, candidates);
+    await Promise.all([
+      writeCachedDhtNodes(dir, candidates),
+      writeCachedDhtNodes(dir, candidates.slice(0, 10)),
+      writeCachedDhtNodes(dir, candidates),
+    ]);
     const loaded = await readCachedDhtNodes(dir);
-    expect(loaded).toHaveLength(MAX_CACHED_DHT_NODES);
-    expect(loaded[0]).toEqual({ host: "127.0.0.1", port: 10_000 });
+    expect(loaded.length).toBeGreaterThan(0);
+    expect(loaded.length).toBeLessThanOrEqual(MAX_CACHED_DHT_NODES);
+
+    await writeCachedDhtNodes(dir, candidates);
+    const reloaded = await readCachedDhtNodes(dir);
+    expect(reloaded).toHaveLength(MAX_CACHED_DHT_NODES);
+    expect(reloaded[0]).toEqual({ host: "127.0.0.1", port: 10_000 });
 
     if (process.platform !== "win32") {
       const mode = statSync(join(dir, DHT_NODES_CACHE_FILENAME)).mode & 0o777;
@@ -182,7 +285,7 @@ describe("DHT bootstrap cache", () => {
 });
 
 describe("PeerRegistry", () => {
-  it("enforces single-use tokens, TTL expiry, 0600 persistence, and revocation callbacks", () => {
+  it("enforces single-use tokens, TTL expiry, 0600 persistence, revoked-key denial, and explicit re-approval", () => {
     const dir = createTempDir();
     let currentTime = 1_700_000_000_000;
     const revokedIds: string[] = [];
@@ -198,6 +301,7 @@ describe("PeerRegistry", () => {
     );
     expect(registry.hasActivePairingWindow()).toBe(false);
     expect(registry.isPeerAllowed(peerKey.publicKey)).toBe(false);
+    expect(registry.isPeerRevoked(peerKey.publicKey)).toBe(false);
 
     const expiredToken = registry.createPairingToken({
       ttlMs: 1_000,
@@ -248,8 +352,79 @@ describe("PeerRegistry", () => {
     expect(revoked?.revokedAt).toBe(currentTime);
     expect(revokedIds).toEqual([redeemed.device.deviceId]);
     expect(registry.isPeerAllowed(peerKey.publicKey)).toBe(false);
+    expect(registry.isPeerRevoked(peerKey.publicKey)).toBe(true);
     expect(registry.listDevices()).toHaveLength(0);
     expect(registry.listDevices({ includeRevoked: true })).toHaveLength(1);
+
+    const genericInvite = registry.createPairingToken({ ttlMs: 60_000 });
+    const deniedRePair = registry.redeemPairingToken(
+      genericInvite.secret,
+      peerKey.publicKey,
+    );
+    expect(deniedRePair).toEqual({
+      ok: false,
+      code: "peer_revoked",
+      error: "Peer key has been revoked and requires explicit re-approval",
+    });
+    expect(registry.isPeerAllowed(peerKey.publicKey)).toBe(false);
+    expect(registry.activePairingTokenCount()).toBe(1);
+
+    const reapproved = registry.reapproveDevice(redeemed.device.deviceId);
+    expect(reapproved?.revokedAt).toBeNull();
+    expect(registry.isPeerAllowed(peerKey.publicKey)).toBe(true);
+    expect(registry.isPeerRevoked(peerKey.publicKey)).toBe(false);
+  });
+
+  it("fails closed on redeem persistence failure and still revokes/disconnects in memory on revoke persistence failure", () => {
+    const dir = createTempDir();
+    const revokedCallbacks: string[] = [];
+    const registry = new PeerRegistry({
+      dataDir: dir,
+      onRevoke: (device) => revokedCallbacks.push(device.deviceId),
+    });
+
+    const peerA = deriveEd25519KeypairFromSeed(
+      Uint8Array.from(randomBytes(32)),
+    );
+    const peerB = deriveEd25519KeypairFromSeed(
+      Uint8Array.from(randomBytes(32)),
+    );
+    const tokenA = registry.createPairingToken({ deviceName: "Peer A" });
+    const pairedA = registry.redeemPairingToken(tokenA.secret, peerA.publicKey);
+    expect(pairedA.ok).toBe(true);
+    if (!pairedA.ok) {
+      throw new Error("expected peer A pairing");
+    }
+
+    const tokenB = registry.createPairingToken({ deviceName: "Peer B" });
+    const registryPath = join(dir, PEER_REGISTRY_FILENAME);
+    rmSync(registryPath, { force: true });
+    mkdirSync(registryPath);
+    writeFileSync(join(registryPath, "blocker"), "locked");
+
+    try {
+      const failedRedeem = registry.redeemPairingToken(
+        tokenB.secret,
+        peerB.publicKey,
+      );
+      expect(failedRedeem.ok).toBe(false);
+      if (!failedRedeem.ok) {
+        expect(failedRedeem.code).toBe("persistence_failed");
+      }
+      expect(registry.isPeerAllowed(peerB.publicKey)).toBe(false);
+
+      expect(() => registry.revokeDevice(pairedA.device.deviceId)).toThrow();
+      expect(revokedCallbacks).toEqual([pairedA.device.deviceId]);
+      expect(registry.isPeerAllowed(peerA.publicKey)).toBe(false);
+      expect(registry.isPeerRevoked(peerA.publicKey)).toBe(true);
+    } finally {
+      rmSync(registryPath, { recursive: true, force: true });
+    }
+
+    const retried = registry.revokeDevice(pairedA.device.deviceId);
+    expect(retried?.revokedAt).not.toBeNull();
+    const reloaded = new PeerRegistry({ dataDir: dir });
+    expect(reloaded.isPeerRevoked(peerA.publicKey)).toBe(true);
   });
 });
 

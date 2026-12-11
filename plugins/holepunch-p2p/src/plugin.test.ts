@@ -18,6 +18,8 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import {
   createHolepunchP2PPlugin,
+  parseLoopbackTarget,
+  type HolepunchP2PPluginOptions,
   type ManagedP2PTransport,
 } from "./plugin.js";
 import type {
@@ -26,6 +28,8 @@ import type {
   PairingOfferInfo,
   RevokeDeviceOutput,
 } from "./types.js";
+
+const BB_P2P_INGRESS_URL_SYMBOL = Symbol.for("bb.holepunchP2p.ingressBaseUrl");
 
 class FakeManagedTransport implements ManagedP2PTransport {
   readonly keypair = deriveEd25519KeypairFromSeed(
@@ -37,6 +41,7 @@ class FakeManagedTransport implements ManagedP2PTransport {
   activeConnectionCount = 0;
   startCount = 0;
   stopCount = 0;
+  startHook: (() => Promise<void>) | null = null;
 
   constructor(options: HolepunchP2PServerOptions) {
     this.options = options;
@@ -57,6 +62,9 @@ class FakeManagedTransport implements ManagedP2PTransport {
 
   async start(): Promise<void> {
     this.startCount += 1;
+    if (this.startHook !== null) {
+      await this.startHook();
+    }
     this.isListening = true;
     this.options.onStateChange?.();
   }
@@ -97,6 +105,7 @@ const hosts: FakePluginHost[] = [];
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  delete (globalThis as Record<symbol, unknown>)[BB_P2P_INGRESS_URL_SYMBOL];
   for (const host of hosts.splice(0)) {
     await host.harness.dispose();
   }
@@ -105,10 +114,22 @@ afterEach(async () => {
   }
 });
 
-async function loadPlugin() {
+async function loadPlugin(
+  overrides: Partial<HolepunchP2PPluginOptions> = {},
+  options: { registerIngressUrl?: string | null } = {},
+) {
   const dataDir = mkdtempSync(join(tmpdir(), "bb-plugin-holepunch-p2p-"));
   tempDirs.push(dataDir);
   let createdTransport: FakeManagedTransport | null = null;
+
+  const ingressUrl =
+    options.registerIngressUrl === undefined
+      ? "http://127.0.0.1:41234"
+      : options.registerIngressUrl;
+  if (ingressUrl !== null) {
+    (globalThis as Record<symbol, string>)[BB_P2P_INGRESS_URL_SYMBOL] =
+      ingressUrl;
+  }
 
   const host = createFakePluginHost({
     pluginId: "bb--holepunch-p2p",
@@ -122,10 +143,13 @@ async function loadPlugin() {
       createdTransport = new FakeManagedTransport(opts);
       return createdTransport;
     },
+    ...overrides,
   });
   await plugin(host.bb);
   const service = host.harness.runService("p2p-transport");
-  await expect.poll(() => createdTransport?.isListening === true).toBe(true);
+  if (overrides.autoStart !== false && ingressUrl !== null) {
+    await expect.poll(() => createdTransport?.isListening === true).toBe(true);
+  }
 
   return {
     host,
@@ -139,11 +163,11 @@ async function loadPlugin() {
   };
 }
 
-describe("holepunch-p2p plugin RPC & lifecycle", () => {
-  it("starts transport targeting loopback port, pairs via URI, lists devices, revokes, and shuts down cleanly", async () => {
+describe("holepunch-p2p plugin RPC, target guards & lifecycle", () => {
+  it("targets registered dedicated P2P ingress port, pairs via URI, lists devices, revokes, and shuts down cleanly", async () => {
     const { host, service, transport } = await loadPlugin();
     expect(transport.options.targetHost).toBe("127.0.0.1");
-    expect(transport.options.targetPort).toBe(38886);
+    expect(transport.options.targetPort).toBe(41234);
 
     const initialStatus = (await host.harness.callRpc(
       "status",
@@ -152,7 +176,7 @@ describe("holepunch-p2p plugin RPC & lifecycle", () => {
     expect(initialStatus).toMatchObject({
       state: "running",
       publicKeyB64Url: transport.publicKeyB64Url,
-      target: "http://127.0.0.1:38886",
+      target: "http://127.0.0.1:41234",
       pairedDeviceCount: 0,
       error: null,
     });
@@ -200,10 +224,84 @@ describe("holepunch-p2p plugin RPC & lifecycle", () => {
     expect(transport.stopCount).toBeGreaterThanOrEqual(1);
     expect(transport.isListening).toBe(false);
   });
+
+  it("enforces literal 127.0.0.1 target URLs and transitions to error state on startup failure (never stuck starting)", async () => {
+    expect(parseLoopbackTarget("http://127.0.0.1:41234")).toEqual({
+      host: "127.0.0.1",
+      port: 41234,
+    });
+    expect(() => parseLoopbackTarget("http://localhost:41234")).toThrow(
+      /127\.0\.0\.1/u,
+    );
+    expect(() => parseLoopbackTarget("http://0.0.0.0:41234")).toThrow(
+      /127\.0\.0\.1/u,
+    );
+    expect(() => parseLoopbackTarget("https://127.0.0.1:41234")).toThrow(
+      /protocol/u,
+    );
+
+    const { host } = await loadPlugin(
+      { autoStart: true },
+      { registerIngressUrl: null },
+    );
+    await expect
+      .poll(async () => {
+        const status = (await host.harness.callRpc(
+          "status",
+          null,
+        )) as HolepunchP2PStatus;
+        return status.state;
+      })
+      .toBe("error");
+    const errStatus = (await host.harness.callRpc(
+      "status",
+      null,
+    )) as HolepunchP2PStatus;
+    expect(errStatus.error).toMatch(/Dedicated P2P ingress/u);
+  });
+
+  it("handles concurrent disposal during startup cleanly without leaking an active transport", async () => {
+    let releaseStart!: () => void;
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+    let created: FakeManagedTransport | null = null;
+
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-plugin-holepunch-race-"));
+    tempDirs.push(dataDir);
+    (globalThis as Record<symbol, string>)[BB_P2P_INGRESS_URL_SYMBOL] =
+      "http://127.0.0.1:41235";
+
+    const host = createFakePluginHost({
+      pluginId: "bb--holepunch-p2p",
+      loopbackBaseUrl: "http://127.0.0.1:38886",
+    });
+    hosts.push(host);
+
+    const plugin = createHolepunchP2PPlugin({
+      dataDir,
+      createTransport: (opts) => {
+        created = new FakeManagedTransport(opts);
+        created.startHook = () => startGate;
+        return created;
+      },
+    });
+    await plugin(host.bb);
+    const service = host.harness.runService("p2p-transport");
+    await expect.poll(() => created?.startCount === 1).toBe(true);
+
+    const disposePromise = host.harness.dispose();
+    releaseStart();
+    service.controller.abort();
+    await Promise.all([disposePromise, service.done]);
+
+    expect(created!.isListening).toBe(false);
+    expect(created!.stopCount).toBeGreaterThanOrEqual(1);
+  });
 });
 
 describe("bb p2p CLI", () => {
-  it("supports status, pair, devices, and revoke commands in text and JSON formats", async () => {
+  it("supports status, pair, devices, and revoke commands in text and JSON formats and shares RPC validation", async () => {
     const { host, transport } = await loadPlugin();
 
     const statusText = await host.harness.runCli(["status"]);
@@ -217,6 +315,18 @@ describe("bb p2p CLI", () => {
       state: "running",
       publicKeyB64Url: transport.publicKeyB64Url,
     });
+
+    const invalidNameRes = await host.harness.runCli(["pair", "--name", "   "]);
+    expect(invalidNameRes.exitCode).not.toBe(0);
+    expect(transport.registry.activePairingTokenCount()).toBe(0);
+
+    const invalidCodeRes = await host.harness.runCli([
+      "pair",
+      "--access-code",
+      "   ",
+    ]);
+    expect(invalidCodeRes.exitCode).not.toBe(0);
+    expect(transport.registry.activePairingTokenCount()).toBe(0);
 
     const pairJson = await host.harness.runCli([
       "pair",

@@ -1,5 +1,7 @@
+import type { Duplex } from "node:stream";
 import * as b4a from "b4a";
 import * as c from "compact-encoding";
+import Protomux from "protomux";
 import type { DhtNodeAddress } from "./dht-cache.js";
 
 export interface CompactEncodingState {
@@ -17,6 +19,7 @@ export interface CompactEncodingCodec<T> {
 export const CTRL_PROTOCOL = "bb/p2p-ctrl/v1";
 export const TCP_MUX_PROTOCOL = "bb/p2p-tcp/v1";
 export const PROTOCOL_VERSION = 1;
+export const LOOPBACK_IPV4_HOST = "127.0.0.1" as const;
 
 export const MAX_CTRL_JSON_BYTES = 8 * 1024;
 export const MAX_PING_BYTES = 16;
@@ -46,10 +49,104 @@ export interface TcpResetFrame {
   code: number;
 }
 
+export function assertLoopbackIpv4Host(
+  host: string,
+  role: string,
+): typeof LOOPBACK_IPV4_HOST {
+  if (host !== LOOPBACK_IPV4_HOST) {
+    throw new Error(
+      `${role} must be literal "${LOOPBACK_IPV4_HOST}", received ${JSON.stringify(host)}`,
+    );
+  }
+  return LOOPBACK_IPV4_HOST;
+}
+
+function toNonFatalWireError(error: unknown): Error {
+  if (
+    error instanceof RangeError ||
+    error instanceof TypeError ||
+    error instanceof SyntaxError ||
+    error instanceof ReferenceError
+  ) {
+    return new Error(`Malformed wire frame: ${error.message}`);
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+export function wrapSafeCodec<T>(
+  codec: CompactEncodingCodec<T>,
+): CompactEncodingCodec<T> {
+  return {
+    preencode(state: CompactEncodingState, value: T): void {
+      codec.preencode(state, value);
+    },
+    encode(state: CompactEncodingState, value: T): void {
+      codec.encode(state, value);
+    },
+    decode(state: CompactEncodingState): T {
+      try {
+        return codec.decode(state);
+      } catch (error) {
+        throw toNonFatalWireError(error);
+      }
+    },
+  };
+}
+
+export const safeUintCodec: CompactEncodingCodec<number> = wrapSafeCodec({
+  preencode(state: CompactEncodingState, value: number): void {
+    c.uint.preencode(state, value);
+  },
+  encode(state: CompactEncodingState, value: number): void {
+    c.uint.encode(state, value);
+  },
+  decode(state: CompactEncodingState): number {
+    if (state.buffer === null || state.start >= state.end) {
+      throw new Error("Truncated uint frame");
+    }
+    return c.uint.decode(state);
+  },
+});
+
+class SafeProtomux extends Protomux {
+  private readonly onWireFault: ((error: Error) => void) | undefined;
+
+  constructor(stream: Duplex, onWireFault?: (error: Error) => void) {
+    super(stream);
+    this.onWireFault = onWireFault;
+  }
+
+  protected override _safeDestroy(error?: unknown): void {
+    (this as unknown as { _destroying: boolean })._destroying = true;
+    const normalized = toNonFatalWireError(error);
+    try {
+      this.stream.destroy(normalized);
+    } catch {
+      void 0;
+    }
+    this.onWireFault?.(normalized);
+  }
+
+  protected override _warn(error?: unknown): void {
+    try {
+      this.stream.emit("warning", toNonFatalWireError(error));
+    } catch {
+      void 0;
+    }
+  }
+}
+
+export function createIsolatedProtomux(
+  stream: Duplex,
+  onWireFault?: (error: Error) => void,
+): Protomux {
+  return new SafeProtomux(stream, onWireFault);
+}
+
 export function createBoundedBufferCodec(
   maxBytes: number,
 ): CompactEncodingCodec<Uint8Array> {
-  return {
+  return wrapSafeCodec({
     preencode(state: CompactEncodingState, value: Uint8Array): void {
       if (value.byteLength > maxBytes) {
         throw new Error(
@@ -73,7 +170,7 @@ export function createBoundedBufferCodec(
       state.start += value.byteLength;
     },
     decode(state: CompactEncodingState): Uint8Array {
-      const length = c.uint.decode(state);
+      const length = safeUintCodec.decode(state);
       if (length > maxBytes) {
         throw new Error(`Decoded buffer length ${length} exceeds ${maxBytes}`);
       }
@@ -84,14 +181,14 @@ export function createBoundedBufferCodec(
       state.start += length;
       return Uint8Array.from(slice);
     },
-  };
+  });
 }
 
 export function createBoundedStringCodec(
   maxBytes: number,
 ): CompactEncodingCodec<string> {
   const bytesCodec = createBoundedBufferCodec(maxBytes);
-  return {
+  return wrapSafeCodec({
     preencode(state: CompactEncodingState, value: string): void {
       bytesCodec.preencode(state, b4a.from(value, "utf8"));
     },
@@ -101,14 +198,14 @@ export function createBoundedStringCodec(
     decode(state: CompactEncodingState): string {
       return b4a.toString(bytesCodec.decode(state), "utf8");
     },
-  };
+  });
 }
 
 export function createRelayHintsCodec(): CompactEncodingCodec<
   readonly DhtNodeAddress[]
 > {
   const hostCodec = createBoundedStringCodec(128);
-  return {
+  return wrapSafeCodec({
     preencode(
       state: CompactEncodingState,
       value: readonly DhtNodeAddress[],
@@ -134,13 +231,16 @@ export function createRelayHintsCodec(): CompactEncodingCodec<
       }
     },
     decode(state: CompactEncodingState): DhtNodeAddress[] {
-      const count = c.uint.decode(state);
+      const count = safeUintCodec.decode(state);
       if (count > MAX_RELAY_HINTS) {
         throw new Error(`Relay hint count ${count} exceeds ${MAX_RELAY_HINTS}`);
       }
       const out: DhtNodeAddress[] = [];
       for (let i = 0; i < count; i += 1) {
         const host = hostCodec.decode(state);
+        if (state.buffer === null || state.start + 2 > state.end) {
+          throw new Error("Truncated relay hint port");
+        }
         const port = c.uint16.decode(state);
         if (host.length > 0 && port > 0 && port <= 65_535) {
           out.push({ host, port });
@@ -148,14 +248,14 @@ export function createRelayHintsCodec(): CompactEncodingCodec<
       }
       return out;
     },
-  };
+  });
 }
 
 export function createTcpDataFrameCodec(
   maxChunkBytes: number = MAX_TCP_FRAME_BYTES,
 ): CompactEncodingCodec<TcpDataFrame> {
   const chunkCodec = createBoundedBufferCodec(maxChunkBytes);
-  return {
+  return wrapSafeCodec({
     preencode(state: CompactEncodingState, value: TcpDataFrame): void {
       c.uint.preencode(state, value.streamId);
       chunkCodec.preencode(state, value.chunk);
@@ -165,15 +265,15 @@ export function createTcpDataFrameCodec(
       chunkCodec.encode(state, value.chunk);
     },
     decode(state: CompactEncodingState): TcpDataFrame {
-      const streamId = c.uint.decode(state);
+      const streamId = safeUintCodec.decode(state);
       const chunk = chunkCodec.decode(state);
       return { streamId, chunk };
     },
-  };
+  });
 }
 
 export function createTcpResetFrameCodec(): CompactEncodingCodec<TcpResetFrame> {
-  return {
+  return wrapSafeCodec({
     preencode(state: CompactEncodingState, value: TcpResetFrame): void {
       c.uint.preencode(state, value.streamId);
       c.uint16.preencode(state, value.code);
@@ -183,11 +283,14 @@ export function createTcpResetFrameCodec(): CompactEncodingCodec<TcpResetFrame> 
       c.uint16.encode(state, value.code);
     },
     decode(state: CompactEncodingState): TcpResetFrame {
-      const streamId = c.uint.decode(state);
+      const streamId = safeUintCodec.decode(state);
+      if (state.buffer === null || state.start + 2 > state.end) {
+        throw new Error("Truncated TCP reset frame");
+      }
       const code = c.uint16.decode(state);
       return { streamId, code };
     },
-  };
+  });
 }
 
 export function parseAuthRequest(raw: string): CtrlAuthRequest | null {

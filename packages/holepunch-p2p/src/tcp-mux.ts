@@ -1,6 +1,5 @@
 import type { Duplex } from "node:stream";
 import type { Socket } from "node:net";
-import * as c from "compact-encoding";
 import type Protomux from "protomux";
 import type { ProtomuxChannel, ProtomuxMessage } from "protomux";
 import { readP2PStreamBufferedBytes } from "./buffered-bytes.js";
@@ -9,6 +8,7 @@ import {
   createTcpResetFrameCodec,
   MAX_TCP_FRAME_BYTES,
   PROTOCOL_VERSION,
+  safeUintCodec,
   TCP_MUX_PROTOCOL,
   TCP_SEND_CHUNK_BYTES,
   type TcpDataFrame,
@@ -18,12 +18,17 @@ import {
 const DEFAULT_MAX_CONCURRENT_STREAMS = 256;
 const DEFAULT_HIGH_WATER_MARK_BYTES = 512 * 1024;
 const DEFAULT_LOW_WATER_MARK_BYTES = 256 * 1024;
+const DEFAULT_MAX_TRANSPORT_BUFFERED_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_STREAM_WRITABLE_BYTES = 1 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_WRITABLE_BYTES = 4 * 1024 * 1024;
+const DRAIN_RECHECK_INTERVAL_MS = 25;
 
 interface LogicalStreamEntry {
   streamId: number;
   socket: Socket;
   localEnded: boolean;
   remoteEnded: boolean;
+  localFinished: boolean;
   localWritePaused: boolean;
   remotePaused: boolean;
   closed: boolean;
@@ -36,6 +41,9 @@ export interface TcpMultiplexerOptions {
   maxConcurrentStreams?: number;
   highWaterMarkBytes?: number;
   lowWaterMarkBytes?: number;
+  maxTransportBufferedBytes?: number;
+  maxStreamWritableBytes?: number;
+  maxTotalWritableBytes?: number;
   onActivity?: () => void;
   onClose?: () => void;
 }
@@ -49,6 +57,11 @@ export class TcpMultiplexer {
   private readonly maxConcurrentStreams: number;
   private readonly highWaterMarkBytes: number;
   private readonly lowWaterMarkBytes: number;
+  private readonly maxTransportBufferedBytes: number;
+  private readonly maxStreamWritableBytes: number;
+  private readonly maxTotalWritableBytes: number;
+  private readonly inboundPauseHighWaterBytes: number;
+  private readonly inboundPauseLowWaterBytes: number;
   private readonly onActivity: (() => void) | undefined;
   private readonly onClose: (() => void) | undefined;
 
@@ -65,6 +78,8 @@ export class TcpMultiplexer {
   private opened = false;
   private closed = false;
   private transportPaused = false;
+  private inboundTransportPaused = false;
+  private drainRecheckTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly openPromise: Promise<void>;
   private resolveOpen!: () => void;
@@ -87,8 +102,28 @@ export class TcpMultiplexer {
       options.maxConcurrentStreams ?? DEFAULT_MAX_CONCURRENT_STREAMS;
     this.highWaterMarkBytes =
       options.highWaterMarkBytes ?? DEFAULT_HIGH_WATER_MARK_BYTES;
-    this.lowWaterMarkBytes =
-      options.lowWaterMarkBytes ?? DEFAULT_LOW_WATER_MARK_BYTES;
+    this.lowWaterMarkBytes = Math.min(
+      options.lowWaterMarkBytes ?? DEFAULT_LOW_WATER_MARK_BYTES,
+      this.highWaterMarkBytes,
+    );
+    this.maxTransportBufferedBytes = Math.max(
+      options.maxTransportBufferedBytes ?? DEFAULT_MAX_TRANSPORT_BUFFERED_BYTES,
+      this.highWaterMarkBytes,
+    );
+    this.maxStreamWritableBytes =
+      options.maxStreamWritableBytes ?? DEFAULT_MAX_STREAM_WRITABLE_BYTES;
+    this.maxTotalWritableBytes = Math.max(
+      options.maxTotalWritableBytes ?? DEFAULT_MAX_TOTAL_WRITABLE_BYTES,
+      this.maxStreamWritableBytes,
+    );
+    this.inboundPauseHighWaterBytes = Math.max(
+      16 * 1024,
+      Math.floor(this.maxTotalWritableBytes / 2),
+    );
+    this.inboundPauseLowWaterBytes = Math.max(
+      8 * 1024,
+      Math.floor(this.inboundPauseHighWaterBytes / 2),
+    );
     this.onActivity = options.onActivity;
     this.onClose = options.onClose;
 
@@ -101,13 +136,16 @@ export class TcpMultiplexer {
     const channel = this.mux.createChannel({
       protocol: TCP_MUX_PROTOCOL,
       unique: true,
-      handshake: c.uint,
+      handshake: safeUintCodec,
       onopen: () => {
         this.opened = true;
         if (!this.openSettled) {
           this.openSettled = true;
           this.resolveOpen();
         }
+      },
+      ondrain: () => {
+        this.maybeResumeTransport();
       },
       onclose: () => {
         this.handleChannelClosed();
@@ -122,7 +160,7 @@ export class TcpMultiplexer {
     this.channel = channel;
 
     this.openMsg = channel.addMessage({
-      encoding: c.uint,
+      encoding: safeUintCodec,
       onmessage: (streamId) => {
         this.onActivity?.();
         this.handleRemoteOpen(streamId);
@@ -136,7 +174,7 @@ export class TcpMultiplexer {
       },
     });
     this.endMsg = channel.addMessage({
-      encoding: c.uint,
+      encoding: safeUintCodec,
       onmessage: (streamId) => {
         this.onActivity?.();
         this.handleRemoteEnd(streamId);
@@ -150,14 +188,14 @@ export class TcpMultiplexer {
       },
     });
     this.pauseMsg = channel.addMessage({
-      encoding: c.uint,
+      encoding: safeUintCodec,
       onmessage: (streamId) => {
         this.onActivity?.();
         this.handleRemotePause(streamId);
       },
     });
     this.resumeMsg = channel.addMessage({
-      encoding: c.uint,
+      encoding: safeUintCodec,
       onmessage: (streamId) => {
         this.onActivity?.();
         this.handleRemoteResume(streamId);
@@ -238,14 +276,46 @@ export class TcpMultiplexer {
     return raw !== null && raw !== this.stream ? raw : null;
   }
 
-  private safeSend(action: () => void): void {
-    if (this.closed || !this.opened) {
+  private totalInboundWritableBytes(): number {
+    let total = 0;
+    for (const entry of this.streams.values()) {
+      if (!entry.closed && !entry.socket.destroyed) {
+        total += entry.socket.writableLength;
+      }
+    }
+    return total;
+  }
+
+  private maybePauseInboundTransport(): void {
+    if (this.closed || this.inboundTransportPaused) {
       return;
     }
+    if (this.totalInboundWritableBytes() >= this.inboundPauseHighWaterBytes) {
+      this.inboundTransportPaused = true;
+      this.stream.pause();
+    }
+  }
+
+  private maybeResumeInboundTransport(): void {
+    if (this.closed || !this.inboundTransportPaused) {
+      return;
+    }
+    if (this.totalInboundWritableBytes() <= this.inboundPauseLowWaterBytes) {
+      this.inboundTransportPaused = false;
+      this.stream.resume();
+    }
+  }
+
+  private safeSend(action: () => unknown): boolean {
+    if (this.closed || !this.opened) {
+      return false;
+    }
     try {
-      action();
+      const result = action();
+      return result !== false;
     } catch {
       this.handleChannelClosed();
+      return false;
     }
   }
 
@@ -255,6 +325,7 @@ export class TcpMultiplexer {
       socket,
       localEnded: false,
       remoteEnded: false,
+      localFinished: false,
       localWritePaused: false,
       remotePaused: false,
       closed: false,
@@ -279,9 +350,15 @@ export class TcpMultiplexer {
       }
       entry.localEnded = true;
       this.safeSend(() => this.endMsg.send(streamId));
-      if (entry.remoteEnded) {
-        this.cleanupStream(streamId, false);
+      this.maybeFinalizeHalfClosed(entry);
+    });
+
+    socket.on("finish", () => {
+      if (entry.closed) {
+        return;
       }
+      entry.localFinished = true;
+      this.maybeFinalizeHalfClosed(entry);
     });
 
     socket.on("error", () => {
@@ -302,9 +379,31 @@ export class TcpMultiplexer {
     return entry;
   }
 
+  private maybeFinalizeHalfClosed(entry: LogicalStreamEntry): void {
+    if (
+      entry.closed ||
+      !entry.localEnded ||
+      !entry.remoteEnded ||
+      !entry.localFinished
+    ) {
+      return;
+    }
+    entry.closed = true;
+    this.streams.delete(entry.streamId);
+    if (!entry.socket.destroyed) {
+      entry.socket.destroy();
+    }
+    this.maybeResumeInboundTransport();
+  }
+
   private sendChunkedData(streamId: number, bytes: Uint8Array): void {
     if (bytes.byteLength <= TCP_SEND_CHUNK_BYTES) {
-      this.safeSend(() => this.dataMsg.send({ streamId, chunk: bytes }));
+      const drained = this.safeSend(() =>
+        this.dataMsg.send({ streamId, chunk: bytes }),
+      );
+      if (!drained) {
+        this.pauseOutboundTransport();
+      }
       return;
     }
     for (
@@ -314,26 +413,65 @@ export class TcpMultiplexer {
     ) {
       const end = Math.min(offset + TCP_SEND_CHUNK_BYTES, bytes.byteLength);
       const slice = bytes.subarray(offset, end);
-      this.safeSend(() => this.dataMsg.send({ streamId, chunk: slice }));
+      const drained = this.safeSend(() =>
+        this.dataMsg.send({ streamId, chunk: slice }),
+      );
       if (this.closed) {
         return;
+      }
+      if (!drained) {
+        this.pauseOutboundTransport();
       }
     }
   }
 
-  private checkTransportBackpressure(): void {
+  private pauseOutboundTransport(): void {
     if (this.closed || this.transportPaused) {
-      return;
-    }
-    if (
-      readP2PStreamBufferedBytes(this.stream, this.mux) <
-      this.highWaterMarkBytes
-    ) {
       return;
     }
     this.transportPaused = true;
     for (const entry of this.streams.values()) {
       entry.socket.pause();
+    }
+    this.scheduleDrainRecheck();
+  }
+
+  private scheduleDrainRecheck(): void {
+    if (
+      this.closed ||
+      !this.transportPaused ||
+      this.drainRecheckTimer !== null
+    ) {
+      return;
+    }
+    this.drainRecheckTimer = setTimeout(() => {
+      this.drainRecheckTimer = null;
+      this.maybeResumeTransport();
+      if (this.transportPaused && !this.closed) {
+        this.scheduleDrainRecheck();
+      }
+    }, DRAIN_RECHECK_INTERVAL_MS);
+    this.drainRecheckTimer.unref?.();
+  }
+
+  private clearDrainRecheck(): void {
+    if (this.drainRecheckTimer !== null) {
+      clearTimeout(this.drainRecheckTimer);
+      this.drainRecheckTimer = null;
+    }
+  }
+
+  private checkTransportBackpressure(): void {
+    if (this.closed) {
+      return;
+    }
+    const buffered = readP2PStreamBufferedBytes(this.stream, this.mux);
+    if (buffered > this.maxTransportBufferedBytes) {
+      this.close();
+      return;
+    }
+    if (buffered >= this.highWaterMarkBytes) {
+      this.pauseOutboundTransport();
     }
   }
 
@@ -347,6 +485,7 @@ export class TcpMultiplexer {
       return;
     }
     this.transportPaused = false;
+    this.clearDrainRecheck();
     for (const entry of this.streams.values()) {
       if (!entry.remotePaused && !entry.closed) {
         entry.socket.resume();
@@ -355,12 +494,15 @@ export class TcpMultiplexer {
   }
 
   private handleRemoteOpen(streamId: number): void {
-    if (
-      this.closed ||
-      this.streams.has(streamId) ||
-      this.streams.size >= this.maxConcurrentStreams ||
-      this.onIncomingOpen === undefined
-    ) {
+    if (this.closed || this.onIncomingOpen === undefined) {
+      this.safeSend(() => this.resetMsg.send({ streamId, code: 1 }));
+      return;
+    }
+    if (this.streams.has(streamId)) {
+      this.cleanupStream(streamId, true);
+      return;
+    }
+    if (this.streams.size >= this.maxConcurrentStreams) {
       this.safeSend(() => this.resetMsg.send({ streamId, code: 1 }));
       return;
     }
@@ -389,6 +531,17 @@ export class TcpMultiplexer {
       this.cleanupStream(frame.streamId, true);
       return;
     }
+    const projectedStreamBytes =
+      entry.socket.writableLength + frame.chunk.byteLength;
+    const projectedTotalBytes =
+      this.totalInboundWritableBytes() + frame.chunk.byteLength;
+    if (
+      projectedStreamBytes > this.maxStreamWritableBytes ||
+      projectedTotalBytes > this.maxTotalWritableBytes
+    ) {
+      this.cleanupStream(frame.streamId, true);
+      return;
+    }
     const ok = entry.socket.write(frame.chunk);
     if (!ok && !entry.localWritePaused) {
       entry.localWritePaused = true;
@@ -399,8 +552,10 @@ export class TcpMultiplexer {
         }
         entry.localWritePaused = false;
         this.safeSend(() => this.resumeMsg.send(frame.streamId));
+        this.maybeResumeInboundTransport();
       });
     }
+    this.maybePauseInboundTransport();
   }
 
   private handleRemoteEnd(streamId: number): void {
@@ -411,10 +566,25 @@ export class TcpMultiplexer {
     entry.remoteEnded = true;
     if (!entry.socket.destroyed && entry.socket.writable) {
       entry.socket.end();
+    } else {
+      entry.localFinished = true;
     }
-    if (entry.localEnded) {
-      this.cleanupStream(streamId, false);
+    this.maybeFinalizeHalfClosed(entry);
+  }
+
+  private abortSocket(socket: Socket): void {
+    if (socket.destroyed) {
+      return;
     }
+    if (typeof socket.resetAndDestroy === "function") {
+      try {
+        socket.resetAndDestroy();
+        return;
+      } catch {
+        void 0;
+      }
+    }
+    socket.destroy();
   }
 
   private handleRemoteReset(streamId: number): void {
@@ -425,10 +595,10 @@ export class TcpMultiplexer {
     entry.closed = true;
     entry.localEnded = true;
     entry.remoteEnded = true;
+    entry.localFinished = true;
     this.streams.delete(streamId);
-    if (!entry.socket.destroyed) {
-      entry.socket.destroy();
-    }
+    this.abortSocket(entry.socket);
+    this.maybeResumeInboundTransport();
   }
 
   private handleRemotePause(streamId: number): void {
@@ -460,10 +630,11 @@ export class TcpMultiplexer {
     this.streams.delete(streamId);
     if (sendReset) {
       this.safeSend(() => this.resetMsg.send({ streamId, code: 2 }));
-    }
-    if (!entry.socket.destroyed) {
+      this.abortSocket(entry.socket);
+    } else if (!entry.socket.destroyed) {
       entry.socket.destroy();
     }
+    this.maybeResumeInboundTransport();
   }
 
   private handleChannelClosed(): void {
@@ -472,16 +643,23 @@ export class TcpMultiplexer {
     }
     this.closed = true;
     this.opened = false;
+    this.clearDrainRecheck();
     this.stream.off("drain", this.handleTransportDrain);
     this.stream.off("close", this.handleTransportClose);
     const rawStream = this.getRawStream();
     rawStream?.off?.("drain", this.handleTransportDrain);
+    if (this.inboundTransportPaused) {
+      this.inboundTransportPaused = false;
+      try {
+        this.stream.resume();
+      } catch {
+        void 0;
+      }
+    }
 
     for (const entry of Array.from(this.streams.values())) {
       entry.closed = true;
-      if (!entry.socket.destroyed) {
-        entry.socket.destroy();
-      }
+      this.abortSocket(entry.socket);
     }
     this.streams.clear();
 

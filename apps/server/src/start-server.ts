@@ -30,6 +30,10 @@ import {
   startWalCheckpointer,
 } from "@bb/db";
 import { initDb } from "./db.js";
+import {
+  registerP2PIngressBaseUrl,
+  startP2PIngressListener,
+} from "./p2p-ingress.js";
 import { createApp } from "./server.js";
 import { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
 import { createMachineAuthService } from "./services/machine-auth.js";
@@ -551,6 +555,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     throw new Error("The bb server listener must be an HTTP/1.1 server");
   }
   injectWebSocket(server);
+  const p2pIngress = await startP2PIngressListener({
+    fetch: app.fetch,
+    injectWebSocket,
+  });
+  registerP2PIngressBaseUrl(p2pIngress.baseUrl);
   const localNetwork = new LocalNetworkAccess({
     bindHost: serverConfig.BB_SERVER_BIND_HOST,
     port: serverConfig.BB_SERVER_PORT,
@@ -663,6 +672,8 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
         });
       });
       await closeWebSockets();
+      registerP2PIngressBaseUrl(null);
+      await p2pIngress.close();
       await closeServer;
       await telemetry.stop();
       await walCheckpointer.stop();

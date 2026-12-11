@@ -1,7 +1,9 @@
 import { createPrivateKey, createPublicKey, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  createExclusiveSecureJsonFile,
+  getErrnoCode,
   hardenExistingSecureFile,
   isUnreadableError,
   writeSecureJsonFile,
@@ -77,6 +79,51 @@ function parseKeypairFile(raw: unknown): P2PKeypair | null {
   return deriveEd25519KeypairFromSeed(seed);
 }
 
+function readExistingP2PKeypair(filePath: string): P2PKeypair | null {
+  let fd: number;
+  try {
+    fd = openSync(filePath, "r");
+  } catch (error) {
+    if (getErrnoCode(error) === "ENOENT") {
+      return null;
+    }
+    throw new Error(
+      `Cannot read P2P keypair at ${filePath}; refusing to regenerate so paired devices remain valid`,
+      { cause: error },
+    );
+  }
+
+  let rawText: string;
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new Error(`P2P keypair path ${filePath} is not a regular file`);
+    }
+    if (stats.size > MAX_P2P_KEYPAIR_FILE_BYTES) {
+      throw new Error(`P2P keypair file at ${filePath} exceeds size limit`);
+    }
+    rawText = readFileSync(fd, "utf8");
+  } catch (error) {
+    if (isUnreadableError(error)) {
+      throw new Error(
+        `Cannot read P2P keypair at ${filePath}; refusing to regenerate so paired devices remain valid`,
+        { cause: error },
+      );
+    }
+    throw error;
+  } finally {
+    closeSync(fd);
+  }
+
+  hardenExistingSecureFile(filePath);
+  const parsed: unknown = JSON.parse(rawText);
+  const keypair = parseKeypairFile(parsed);
+  if (keypair === null) {
+    throw new Error(`Invalid P2P keypair file format at ${filePath}`);
+  }
+  return keypair;
+}
+
 export function writeNewP2PKeypair(
   dataDir: string,
   filename: string = P2P_KEYPAIR_FILENAME,
@@ -97,27 +144,28 @@ export function loadOrCreateP2PKeypair(
   filename: string = P2P_KEYPAIR_FILENAME,
 ): P2PKeypair {
   const filePath = join(dataDir, filename);
-  if (existsSync(filePath)) {
-    try {
-      if (statSync(filePath).size > MAX_P2P_KEYPAIR_FILE_BYTES) {
-        throw new Error(`P2P keypair file at ${filePath} exceeds size limit`);
-      }
-      const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-      hardenExistingSecureFile(filePath);
-      const keypair = parseKeypairFile(parsed);
-      if (keypair !== null) {
-        return keypair;
-      }
-      throw new Error(`Invalid P2P keypair file format at ${filePath}`);
-    } catch (error) {
-      if (isUnreadableError(error)) {
-        throw new Error(
-          `Cannot read P2P keypair at ${filePath}; refusing to regenerate so paired devices remain valid`,
-          { cause: error },
-        );
-      }
-      throw error;
-    }
+  const existing = readExistingP2PKeypair(filePath);
+  if (existing !== null) {
+    return existing;
   }
-  return writeNewP2PKeypair(dataDir, filename);
+
+  const seed = Uint8Array.from(randomBytes(32));
+  const keypair = deriveEd25519KeypairFromSeed(seed);
+  const payload: P2PKeypairFile = {
+    v: KEYPAIR_VERSION,
+    seedB64: Buffer.from(seed).toString("base64"),
+    publicKeyB64: keypair.publicKeyB64,
+  };
+  const created = createExclusiveSecureJsonFile(filePath, payload);
+  if (created) {
+    return keypair;
+  }
+
+  const winner = readExistingP2PKeypair(filePath);
+  if (winner === null) {
+    throw new Error(
+      `Cannot read P2P keypair at ${filePath} after concurrent creation`,
+    );
+  }
+  return winner;
 }

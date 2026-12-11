@@ -12,6 +12,10 @@ import { getOwnerUserId, getThread, type DbConnection } from "@bb/db";
 import type { Context } from "hono";
 import { ApiError } from "./errors.js";
 import {
+  isRemoteP2PRequest,
+  P2P_REMOTE_ADDRESS_SENTINEL,
+} from "./p2p-ingress.js";
+import {
   getRequestAccess,
   isAuthenticatedAccess,
   isLoopbackPeer,
@@ -45,6 +49,13 @@ declare module "hono" {
 }
 
 export function captureTrustedRemoteAddress(context: Context): void {
+  if (isRemoteP2PRequest(context)) {
+    context.set(
+      TRUSTED_REMOTE_ADDRESS_CONTEXT_KEY,
+      P2P_REMOTE_ADDRESS_SENTINEL,
+    );
+    return;
+  }
   try {
     context.set(
       TRUSTED_REMOTE_ADDRESS_CONTEXT_KEY,

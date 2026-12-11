@@ -5,11 +5,15 @@ import {
   type BbPluginApi,
   type PluginCliResult,
 } from "@get-bb/plugin-sdk";
+import type { z } from "zod";
 import type { HolepunchP2PControls } from "./rpc.js";
-import type {
-  HolepunchP2PStatus,
-  PairedDeviceInfo,
-  PairingOfferInfo,
+import {
+  listDevicesInputSchema,
+  pairRequestSchema,
+  revokeDeviceInputSchema,
+  type HolepunchP2PStatus,
+  type PairedDeviceInfo,
+  type PairingOfferInfo,
 } from "./types.js";
 
 const DESCRIPTION = [
@@ -28,6 +32,23 @@ const JSON_OPTION = {
 
 function asJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+function parseSharedInput<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const detail =
+      issue === undefined
+        ? parsed.error.message
+        : issue.path.length > 0
+          ? `${issue.path.join(".")}: ${issue.message}`
+          : issue.message;
+    throw new PluginCliError(`Invalid input (${detail})`, {
+      code: "invalid_input",
+    });
+  }
+  return parsed.data;
 }
 
 export function formatStatus(status: HolepunchP2PStatus): string {
@@ -138,7 +159,7 @@ export function registerHolepunchP2PCli(
           },
           run: (input) =>
             attempt(async () => {
-              const offer = await controls.pair({
+              const validated = parseSharedInput(pairRequestSchema, {
                 ...(input.options.name === undefined
                   ? {}
                   : { deviceName: input.options.name }),
@@ -149,6 +170,7 @@ export function registerHolepunchP2PCli(
                   ? {}
                   : { accessCode: input.options["access-code"] }),
               });
+              const offer = await controls.pair(validated);
               return {
                 exitCode: 0,
                 stdout: input.options.json
@@ -168,9 +190,10 @@ export function registerHolepunchP2PCli(
           },
           run: (input) =>
             attempt(async () => {
-              const result = await controls.devices({
+              const validated = parseSharedInput(listDevicesInputSchema, {
                 includeRevoked: input.options.all,
               });
+              const result = await controls.devices(validated);
               return {
                 exitCode: 0,
                 stdout: input.options.json
@@ -191,9 +214,10 @@ export function registerHolepunchP2PCli(
           options: { json: JSON_OPTION },
           run: (input) =>
             attempt(async () => {
-              const result = await controls.revoke({
+              const validated = parseSharedInput(revokeDeviceInputSchema, {
                 deviceId: input.positionals.deviceId,
               });
+              const result = await controls.revoke(validated);
               return {
                 exitCode: 0,
                 stdout: input.options.json

@@ -10,8 +10,9 @@ afterEach(() => {
   cleanup();
 });
 
-const SAMPLE_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const SAMPLE_HEX = "00".repeat(32);
+const SAMPLE_KEY = "L82m08Q32G_c_R18g4eE-4F3H8sW1H5p6V3x2s4Y1mI";
+const SAMPLE_HEX =
+  "2fcdab3bc437d86fdcf11d7c838784fb81771fcb16d47e69e95df1dace18d662";
 
 function makeStatus(
   overrides: Partial<HolepunchP2PStatus> = {},
@@ -20,7 +21,7 @@ function makeStatus(
     state: "running",
     publicKeyB64Url: SAMPLE_KEY,
     publicKeyHex: SAMPLE_HEX,
-    target: "http://127.0.0.1:38886",
+    target: "http://127.0.0.1:41234",
     activeConnections: 1,
     activePairingTokens: 0,
     pairedDeviceCount: 1,
@@ -40,7 +41,7 @@ function makeStatus(
 }
 
 describe("holepunch-p2p settings section", () => {
-  it("renders status, server peer key, paired devices, pairing QR URI, and revoke action", async () => {
+  it("renders status, server peer key, paired devices, honest P2P pairing QR URI, and revoke action", async () => {
     const offer: PairingOfferInfo = {
       tokenId: "pair_001",
       uri: `bb-p2p://${SAMPLE_KEY}?p=secret_token_1234567890`,
@@ -79,6 +80,12 @@ describe("holepunch-p2p settings section", () => {
     fireEvent.click(slot.getByRole("button", { name: "Pair Phone" }));
     await slot.findByText(offer.uri);
     await slot.findByAltText("Holepunch P2P pairing QR code");
+    expect(
+      slot.getByText(/P2P-enabled mobile client \(Phase 3\)/u),
+    ).toBeTruthy();
+    expect(
+      slot.getByText(/Standard bb Connect QR scanners do not accept/u),
+    ).toBeTruthy();
 
     fireEvent.click(slot.getByRole("button", { name: "Revoke" }));
     await slot.findByText(/No mobile devices paired yet/u);

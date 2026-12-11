@@ -1,8 +1,11 @@
 import HyperDHT, { type HyperDHTStream } from "hyperdht";
 
+export const LOOPBACK_DHT_HOST = "127.0.0.1" as const;
+
 export class LocalDhtNetwork {
   private readonly nodes: HyperDHT[] = [];
   readonly bootstrapAddr: string;
+  readonly dhtHost = LOOPBACK_DHT_HOST;
 
   private constructor(
     bootstrapAddr: string,
@@ -14,16 +17,23 @@ export class LocalDhtNetwork {
   }
 
   static async create(): Promise<LocalDhtNetwork> {
-    const bootstrapNode = new HyperDHT({ ephemeral: false, bootstrap: [] });
+    const bootstrapNode = new HyperDHT({
+      ephemeral: false,
+      host: LOOPBACK_DHT_HOST,
+      port: 0,
+      bootstrap: [],
+    });
     bootstrapNode.on?.("error", () => {});
     await bootstrapNode.ready();
     if (typeof bootstrapNode.fullyBootstrapped === "function") {
       await bootstrapNode.fullyBootstrapped();
     }
-    const bootstrapAddr = `127.0.0.1:${bootstrapNode.address().port}`;
+    const bootstrapAddr = `${LOOPBACK_DHT_HOST}:${bootstrapNode.address().port}`;
 
     const relayPeer = new HyperDHT({
       ephemeral: false,
+      host: LOOPBACK_DHT_HOST,
+      port: 0,
       bootstrap: [bootstrapAddr],
     });
     relayPeer.on?.("error", () => {});
@@ -38,6 +48,8 @@ export class LocalDhtNetwork {
   async createClientDht(): Promise<HyperDHT> {
     const clientDht = new HyperDHT({
       ephemeral: true,
+      host: LOOPBACK_DHT_HOST,
+      port: 0,
       bootstrap: [this.bootstrapAddr],
     });
     clientDht.on?.("error", () => {});

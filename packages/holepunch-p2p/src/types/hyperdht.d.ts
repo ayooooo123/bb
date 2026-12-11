@@ -31,6 +31,7 @@ declare module "hyperdht" {
       bootstrap?: readonly string[];
       nodes?: readonly HyperDHTNodeAddress[];
       ephemeral?: boolean;
+      host?: string;
       port?: number;
       connectionKeepAlive?: number | false;
       keyPair?: {

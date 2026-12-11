@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -80,7 +81,7 @@ export async function writeCachedDhtNodes(
     return;
   }
   const target = join(dataDir, filename);
-  const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  const temp = `${target}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   const payload: CachedDhtNodesFile = { v: 1, nodes: sanitized };
   const serialized = JSON.stringify(payload);
   if (Buffer.byteLength(serialized, "utf8") > MAX_DHT_CACHE_FILE_BYTES) {
@@ -88,7 +89,11 @@ export async function writeCachedDhtNodes(
   }
   try {
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(temp, serialized, { encoding: "utf8", mode: 0o600 });
+    await writeFile(temp, serialized, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
     await rename(temp, target);
   } catch {
     await rm(temp, { force: true }).catch(() => {});

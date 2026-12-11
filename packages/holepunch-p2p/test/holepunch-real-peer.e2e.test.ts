@@ -1,18 +1,31 @@
 import { createHash, randomBytes } from "node:crypto";
 import http, { type Server as HttpServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  createIsolatedProtomux,
+  CTRL_PROTOCOL,
   decodePairingUri,
   deriveEd25519KeypairFromSeed,
   HolepunchP2PAuthError,
   HolepunchP2PClient,
   HolepunchP2PServer,
+  MAX_CTRL_JSON_BYTES,
+  MAX_TCP_FRAME_BYTES,
+  PROTOCOL_VERSION,
+  safeUintCodec,
+  TCP_MUX_PROTOCOL,
+  type CtrlAuthResponse,
 } from "../src/index.js";
+import {
+  createBoundedStringCodec,
+  createTcpDataFrameCodec,
+  createTcpResetFrameCodec,
+} from "../src/protocol.js";
 import { LocalDhtNetwork } from "./harness/local-dht-network.js";
 import { AsyncQueue, AsyncSignal } from "./harness/readiness-barriers.js";
 
@@ -21,10 +34,12 @@ const RANGE_PAYLOAD = randomBytes(RANGE_PAYLOAD_BYTES);
 
 interface TargetHttpWsServer {
   port: number;
+  connectionCount: number;
   close(): Promise<void>;
 }
 
 async function startTargetHttpWsServer(): Promise<TargetHttpWsServer> {
+  let connectionCount = 0;
   const httpServer: HttpServer = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/api/v1/echo-headers") {
@@ -91,6 +106,9 @@ async function startTargetHttpWsServer(): Promise<TargetHttpWsServer> {
     res.writeHead(404);
     res.end("not found");
   });
+  httpServer.on("connection", () => {
+    connectionCount += 1;
+  });
 
   const wss = new WebSocketServer({ server: httpServer, path: "/ws" });
   wss.on("connection", (ws) => {
@@ -115,6 +133,9 @@ async function startTargetHttpWsServer(): Promise<TargetHttpWsServer> {
   const port = (httpServer.address() as AddressInfo).port;
   return {
     port,
+    get connectionCount(): number {
+      return connectionCount;
+    },
     async close(): Promise<void> {
       for (const client of wss.clients) {
         client.terminate();
@@ -141,6 +162,8 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
   let targetServer: TargetHttpWsServer;
   const activeServers: HolepunchP2PServer[] = [];
   const activeClients: HolepunchP2PClient[] = [];
+  const activeNetServers: net.Server[] = [];
+  const activeNetSockets = new Set<Socket>();
   const tempDirs: string[] = [];
 
   beforeAll(async () => {
@@ -161,6 +184,16 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
         .stop()
         .catch(() => {});
     }
+    for (const sock of Array.from(activeNetSockets)) {
+      sock.destroy();
+    }
+    activeNetSockets.clear();
+    while (activeNetServers.length > 0) {
+      const srv = activeNetServers.pop()!;
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve());
+      });
+    }
     while (tempDirs.length > 0) {
       rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }
@@ -171,7 +204,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     await dhtNetwork?.destroy();
   });
 
-  it("Pillar 1: enforces firewall denial, pairs via bb-p2p:// URI, pins key, and rejects reused/invalid/expired tokens", async () => {
+  it("Pillar 1: enforces firewall denial, pairs via bb-p2p:// URI, pins key, enforces single-use concurrency, and rejects reused/invalid/expired tokens", async () => {
     const dataDir = makeTempDir();
     tempDirs.push(dataDir);
     let clock = 1_700_000_000_000;
@@ -180,6 +213,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     const server = new HolepunchP2PServer({
       dataDir,
       targetPort: targetServer.port,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
       now: () => clock,
       onFirewallRejected: (hex) => rejectedPeers.push(hex),
@@ -193,6 +227,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     const blockedClient = new HolepunchP2PClient({
       serverPublicKey: server.publicKeyB64Url,
       keypair: strangerKey,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
       connectTimeoutMs: 5_000,
     });
@@ -211,24 +246,44 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     expect(parsedOffer.serverPublicKeyHex).toBe(server.publicKeyHex);
     expect(parsedOffer.accessCode).toBe("TEST-CODE-1");
 
-    const clientKey = deriveEd25519KeypairFromSeed(
+    const clientKeyA = deriveEd25519KeypairFromSeed(
       Uint8Array.from(randomBytes(32)),
     );
-    const pairedClient = new HolepunchP2PClient({
+    const clientKeyB = deriveEd25519KeypairFromSeed(
+      Uint8Array.from(randomBytes(32)),
+    );
+    const racerA = new HolepunchP2PClient({
       serverPublicKey: parsedOffer.serverPublicKeyB64Url,
-      keypair: clientKey,
+      keypair: clientKeyA,
       pairingSecret: parsedOffer.pairingSecret,
-      deviceName: "Pixel E2E",
+      deviceName: "Pixel E2E A",
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
-    activeClients.push(pairedClient);
+    const racerB = new HolepunchP2PClient({
+      serverPublicKey: parsedOffer.serverPublicKeyB64Url,
+      keypair: clientKeyB,
+      pairingSecret: parsedOffer.pairingSecret,
+      deviceName: "Pixel E2E B",
+      dhtHost: dhtNetwork.dhtHost,
+      bootstrap: [dhtNetwork.bootstrapAddr],
+    });
+    activeClients.push(racerA, racerB);
 
-    const connected = await pairedClient.connect();
-    expect(connected.deviceId).toMatch(/^p2p_/u);
+    const raceResults = await Promise.allSettled([
+      racerA.connect(),
+      racerB.connect(),
+    ]);
+    const fulfilled = raceResults.filter((r) => r.status === "fulfilled");
+    const rejected = raceResults.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
     expect(server.listDevices()).toHaveLength(1);
-    expect(server.listDevices()[0]?.peerPublicKeyHex).toBe(
-      clientKey.publicKeyHex,
-    );
+    expect(
+      [clientKeyA.publicKeyHex, clientKeyB.publicKeyHex].includes(
+        server.listDevices()[0]!.peerPublicKeyHex,
+      ),
+    ).toBe(true);
 
     const reuseOffer = server.createPairingOffer({ ttlMs: 60_000 });
     expect(reuseOffer.token.secret).not.toBe(offer.token.secret);
@@ -237,6 +292,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
       serverPublicKey: server.publicKeyB64Url,
       keypair: deriveEd25519KeypairFromSeed(Uint8Array.from(randomBytes(32))),
       pairingSecret: parsedOffer.pairingSecret,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
     activeClients.push(reuseAttempt);
@@ -249,6 +305,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
       serverPublicKey: server.publicKeyB64Url,
       keypair: deriveEd25519KeypairFromSeed(Uint8Array.from(randomBytes(32))),
       pairingSecret: "definitely-not-a-valid-secret-1234",
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
     activeClients.push(badSecretAttempt);
@@ -266,6 +323,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
       serverPublicKey: server.publicKeyB64Url,
       keypair: deriveEd25519KeypairFromSeed(Uint8Array.from(randomBytes(32))),
       pairingSecret: shortLived.token.secret,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
     activeClients.push(expiredAttempt);
@@ -275,13 +333,14 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     });
   });
 
-  it("Pillar 2: proxies HTTP GET/POST, Host & Range headers, concurrent requests, and bidirectional WebSocket frames", async () => {
+  it("Pillar 2: proxies HTTP GET/POST, Host & Range headers, concurrent requests, bidirectional WebSockets, and clean half-close flush", async () => {
     const dataDir = makeTempDir();
     tempDirs.push(dataDir);
 
     const server = new HolepunchP2PServer({
       dataDir,
       targetPort: targetServer.port,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
     activeServers.push(server);
@@ -292,6 +351,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
       serverPublicKey: server.publicKeyB64Url,
       keypair: deriveEd25519KeypairFromSeed(Uint8Array.from(randomBytes(32))),
       pairingSecret: offer.token.secret,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
     activeClients.push(client);
@@ -389,18 +449,97 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     ws.on("close", () => wsClosed.resolve());
     ws.close();
     await wsClosed.wait(5_000, "websocket close");
+
+    const halfClosePayload = randomBytes(128 * 1024);
+    const halfCloseTarget = net.createServer(
+      { allowHalfOpen: true },
+      (sock) => {
+        activeNetSockets.add(sock);
+        sock.once("close", () => activeNetSockets.delete(sock));
+        sock.on("error", () => {});
+        sock.resume();
+        sock.on("end", () => {
+          sock.end(halfClosePayload);
+        });
+      },
+    );
+    activeNetServers.push(halfCloseTarget);
+    await new Promise<void>((resolve) =>
+      halfCloseTarget.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const halfClosePort = (halfCloseTarget.address() as AddressInfo).port;
+
+    const halfDir = makeTempDir();
+    tempDirs.push(halfDir);
+    const halfServer = new HolepunchP2PServer({
+      dataDir: halfDir,
+      targetPort: halfClosePort,
+      dhtHost: dhtNetwork.dhtHost,
+      bootstrap: [dhtNetwork.bootstrapAddr],
+    });
+    activeServers.push(halfServer);
+    await halfServer.start();
+    const halfOffer = halfServer.createPairingOffer();
+    const halfClient = new HolepunchP2PClient({
+      serverPublicKey: halfServer.publicKeyB64Url,
+      keypair: deriveEd25519KeypairFromSeed(Uint8Array.from(randomBytes(32))),
+      pairingSecret: halfOffer.token.secret,
+      dhtHost: dhtNetwork.dhtHost,
+      bootstrap: [dhtNetwork.bootstrapAddr],
+    });
+    activeClients.push(halfClient);
+    const halfConn = await halfClient.connect();
+
+    const receivedChunks: Buffer[] = [];
+    const halfDone = new AsyncSignal<void>();
+    const localSock = net.connect({
+      host: "127.0.0.1",
+      port: halfConn.localPort,
+      allowHalfOpen: true,
+    });
+    localSock.on("data", (chunk: Buffer) => receivedChunks.push(chunk));
+    localSock.on("end", () => halfDone.resolve());
+    localSock.on("error", (err) => halfDone.reject(err));
+    localSock.once("connect", () => {
+      localSock.end(Buffer.from("request-done"));
+    });
+    await halfDone.wait(10_000, "half-close response flush");
+    const fullReceived = Buffer.concat(receivedChunks);
+    expect(fullReceived.byteLength).toBe(halfClosePayload.byteLength);
+    expect(sha256Hex(fullReceived)).toBe(sha256Hex(halfClosePayload));
+    localSock.destroy();
   });
 
-  it("Pillar 3: survives abrupt peer drop, reloads persisted keypair/peers across host restart, and handles suspend/resume", async () => {
+  it("Pillar 3: survives abrupt peer drop (including mid-stream reset), reloads persisted keypair/peers across host restart, and handles suspend/resume", async () => {
     const dataDir = makeTempDir();
     tempDirs.push(dataDir);
-    const sessionClosed = new AsyncSignal<void>();
+    const sessionClosedQueue = new AsyncQueue<number>();
+
+    const liveSocketOpened = new AsyncSignal<Socket>();
+    const liveSocketClosed = new AsyncSignal<void>();
+    const liveTarget = net.createServer({ allowHalfOpen: true }, (sock) => {
+      activeNetSockets.add(sock);
+      liveSocketOpened.resolve(sock);
+      sock.once("close", () => {
+        activeNetSockets.delete(sock);
+        liveSocketClosed.resolve();
+      });
+      sock.on("error", () => {});
+      sock.resume();
+    });
+    activeNetServers.push(liveTarget);
+    await new Promise<void>((resolve) =>
+      liveTarget.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const liveTargetPort = (liveTarget.address() as AddressInfo).port;
 
     const server1 = new HolepunchP2PServer({
       dataDir,
-      targetPort: targetServer.port,
+      targetPort: liveTargetPort,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
-      onSessionClosed: () => sessionClosed.resolve(),
+      onSessionClosed: () =>
+        sessionClosedQueue.push(server1.activeConnectionCount),
     });
     activeServers.push(server1);
     await server1.start();
@@ -419,7 +558,11 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     rawConn.once("open", () => rawOpen.resolve());
     await rawOpen.wait(10_000, "raw peer open");
     rawConn.destroy(new Error("ECONNRESET"));
-    await sessionClosed.wait(10_000, "server session cleanup after ECONNRESET");
+    await sessionClosedQueue.nextMatching(
+      (count) => count === 0,
+      10_000,
+      "server session cleanup after pre-auth ECONNRESET",
+    );
     expect(server1.isListening).toBe(true);
 
     const client1 = new HolepunchP2PClient({
@@ -427,11 +570,27 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
       keypair: clientKey,
       pairingSecret: dropOffer.token.secret,
       deviceName: "Persistent Phone",
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
     activeClients.push(client1);
-    await client1.connect();
+    const conn1 = await client1.connect();
+
+    const activeLocalSock = net.connect(conn1.localPort, "127.0.0.1");
+    activeLocalSock.on("error", () => {});
+    activeLocalSock.write("live-stream-bytes");
+    await liveSocketOpened.wait(10_000, "live target socket open");
+
     await client1.close();
+    await Promise.all([
+      liveSocketClosed.wait(10_000, "target socket closed on peer drop"),
+      sessionClosedQueue.nextMatching(
+        (count) => count === 0,
+        10_000,
+        "server cleaned up after active stream reset",
+      ),
+    ]);
+    activeLocalSock.destroy();
 
     await server1.suspend();
     expect(server1.isSuspended).toBe(true);
@@ -443,6 +602,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     const server2 = new HolepunchP2PServer({
       dataDir,
       targetPort: targetServer.port,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
     activeServers.push(server2);
@@ -454,6 +614,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     const reconnectedClient = new HolepunchP2PClient({
       serverPublicKey: serverPubKey,
       keypair: clientKey,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
     activeClients.push(reconnectedClient);
@@ -466,7 +627,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     expect(((await res.json()) as { seq: string }).seq).toBe("restarted");
   });
 
-  it("Pillar 4: revocation drops active connections immediately & blocks reconnect, and maxConnections + preAuthTimeout reclaim slots", async () => {
+  it("Pillar 4: enforces revocation even during open pairing windows, maxConnections + pre-auth timeout, malformed wire isolation, pre-auth tcp rejection, late-auth latch, duplicate streamId teardown, and backpressure cap", async () => {
     const dataDir = makeTempDir();
     tempDirs.push(dataDir);
     const sessionClosedQueue = new AsyncQueue<number>();
@@ -475,9 +636,10 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     const server = new HolepunchP2PServer({
       dataDir,
       targetPort: targetServer.port,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
       maxConnections: 1,
-      preAuthTimeoutMs: 300,
+      preAuthTimeoutMs: 250,
       onSessionClosed: () =>
         sessionClosedQueue.push(server.activeConnectionCount),
       onFirewallRejected: (hex) => firewallRejectedQueue.push(hex),
@@ -486,21 +648,89 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     await server.start();
 
     const offerA = server.createPairingOffer({ deviceName: "Revocable Phone" });
-    const idleKey = deriveEd25519KeypairFromSeed(
+    const badWireKey = deriveEd25519KeypairFromSeed(
       Uint8Array.from(randomBytes(32)),
     );
-    const idleRawConn = await dhtNetwork.connectRaw(server.publicKey, idleKey);
-    const idleOpened = new AsyncSignal<void>();
-    idleRawConn.once("open", () => idleOpened.resolve());
-    await idleOpened.wait(10_000, "idle raw peer open");
-
-    const remainingAfterPreAuthEviction = await sessionClosedQueue.nextMatching(
+    const badWireConn = await dhtNetwork.connectRaw(
+      server.publicKey,
+      badWireKey,
+    );
+    const badWireOpen = new AsyncSignal<void>();
+    badWireConn.once("open", () => badWireOpen.resolve());
+    await badWireOpen.wait(10_000, "malformed wire peer open");
+    badWireConn.write(Buffer.from([0xff]));
+    await sessionClosedQueue.nextMatching(
       (count) => count === 0,
       5_000,
-      "pre-auth slot reclamation",
+      "malformed wire session isolated",
     );
-    expect(remainingAfterPreAuthEviction).toBe(0);
-    idleRawConn.destroy();
+    badWireConn.destroy();
+    expect(server.isListening).toBe(true);
+
+    const targetConnectionsBefore = targetServer.connectionCount;
+    const preAuthTcpKey = deriveEd25519KeypairFromSeed(
+      Uint8Array.from(randomBytes(32)),
+    );
+    const preAuthTcpConn = await dhtNetwork.connectRaw(
+      server.publicKey,
+      preAuthTcpKey,
+    );
+    const preAuthMux = createIsolatedProtomux(preAuthTcpConn);
+    const rogueTcpCh = preAuthMux.createChannel({
+      protocol: TCP_MUX_PROTOCOL,
+      unique: true,
+      handshake: safeUintCodec,
+    });
+    const rogueOpenMsg = rogueTcpCh!.addMessage({ encoding: safeUintCodec });
+    rogueTcpCh!.open(PROTOCOL_VERSION);
+    rogueOpenMsg.send(1);
+    await sessionClosedQueue.nextMatching(
+      (count) => count === 0,
+      5_000,
+      "pre-auth tcp channel rejected",
+    );
+    preAuthTcpConn.destroy();
+    expect(targetServer.connectionCount).toBe(targetConnectionsBefore);
+
+    const lateAuthKey = deriveEd25519KeypairFromSeed(
+      Uint8Array.from(randomBytes(32)),
+    );
+    const lateConn = await dhtNetwork.connectRaw(server.publicKey, lateAuthKey);
+    const lateMux = createIsolatedProtomux(lateConn);
+    const authCodec = createBoundedStringCodec(MAX_CTRL_JSON_BYTES);
+    const lateRejectMsg = new AsyncSignal<CtrlAuthResponse>();
+    const lateCtrl = lateMux.createChannel({
+      protocol: CTRL_PROTOCOL,
+      unique: true,
+      handshake: safeUintCodec,
+    });
+    const lateAuthReq = lateCtrl!.addMessage({ encoding: authCodec });
+    lateCtrl!.addMessage({
+      encoding: authCodec,
+      onmessage: (raw) => {
+        const parsed = JSON.parse(raw) as CtrlAuthResponse;
+        lateRejectMsg.resolve(parsed);
+        try {
+          lateAuthReq.send(JSON.stringify({ secret: offerA.token.secret }));
+        } catch {
+          void 0;
+        }
+      },
+    });
+    lateCtrl!.open(PROTOCOL_VERSION);
+    const timeoutResp = await lateRejectMsg.wait(
+      5_000,
+      "pre-auth timeout response",
+    );
+    expect(timeoutResp).toMatchObject({ ok: false, code: "pre_auth_timeout" });
+    await sessionClosedQueue.nextMatching(
+      (count) => count === 0,
+      5_000,
+      "late-auth session evicted",
+    );
+    lateConn.destroy();
+    expect(server.listDevices()).toHaveLength(0);
+    expect(server.registry.hasActivePairingWindow()).toBe(true);
 
     const peerKeyB = deriveEd25519KeypairFromSeed(
       Uint8Array.from(randomBytes(32)),
@@ -521,6 +751,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
       keypair: pairedKeyA,
       pairingSecret: offerA.token.secret,
       deviceName: "Revocable Phone",
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
       onClose: () => clientClosed.resolve(),
     });
@@ -532,6 +763,7 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     const overflowClientB = new HolepunchP2PClient({
       serverPublicKey: server.publicKeyB64Url,
       keypair: peerKeyB,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
       connectTimeoutMs: 2_500,
     });
@@ -556,31 +788,145 @@ describe("Holepunch P2P 4-pillar local-DHT E2E", () => {
     ]);
     expect(server.activeConnectionCount).toBe(0);
 
-    const reconnectAfterRevoke = new HolepunchP2PClient({
+    const offerC = server.createPairingOffer({ deviceName: "Fresh Phone C" });
+    const reconnectWhileOpen = new HolepunchP2PClient({
       serverPublicKey: server.publicKeyB64Url,
       keypair: pairedKeyA,
+      pairingSecret: offerC.token.secret,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
       connectTimeoutMs: 3_000,
     });
-    activeClients.push(reconnectAfterRevoke);
-    await expect(reconnectAfterRevoke.connect()).rejects.toThrow();
+    activeClients.push(reconnectWhileOpen);
+    await expect(reconnectWhileOpen.connect()).rejects.toThrow();
     const blockedHex = await firewallRejectedQueue.next(
       5_000,
-      "firewall rejection of revoked peer",
+      "firewall rejection of revoked peer during open window",
     );
     expect(blockedHex).toBe(pairedKeyA.publicKeyHex);
 
-    const controlClientB = new HolepunchP2PClient({
+    const freshClientC = new HolepunchP2PClient({
       serverPublicKey: server.publicKeyB64Url,
-      keypair: peerKeyB,
+      keypair: deriveEd25519KeypairFromSeed(Uint8Array.from(randomBytes(32))),
+      pairingSecret: offerC.token.secret,
+      dhtHost: dhtNetwork.dhtHost,
       bootstrap: [dhtNetwork.bootstrapAddr],
     });
-    activeClients.push(controlClientB);
-    const controlConnected = await controlClientB.connect();
-    const controlRes = await fetch(
-      `${controlConnected.localBaseUrl}/api/v1/echo-headers?seq=control`,
+    activeClients.push(freshClientC);
+    const freshConnected = await freshClientC.connect();
+    const freshRes = await fetch(
+      `${freshConnected.localBaseUrl}/api/v1/echo-headers?seq=fresh-c`,
     );
-    expect(controlRes.status).toBe(200);
-    expect(((await controlRes.json()) as { seq: string }).seq).toBe("control");
+    expect(freshRes.status).toBe(200);
+    expect(((await freshRes.json()) as { seq: string }).seq).toBe("fresh-c");
+    await freshClientC.close();
+
+    const sockEvents = new AsyncQueue<string>();
+    const pausedTargetSockets: Socket[] = [];
+    const customTarget = net.createServer({ allowHalfOpen: true }, (sock) => {
+      activeNetSockets.add(sock);
+      sock.pause();
+      pausedTargetSockets.push(sock);
+      sockEvents.push("open");
+      sock.once("close", () => {
+        activeNetSockets.delete(sock);
+        sockEvents.push("close");
+      });
+      sock.on("error", () => {});
+    });
+    activeNetServers.push(customTarget);
+    await new Promise<void>((resolve) =>
+      customTarget.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const customTargetPort = (customTarget.address() as AddressInfo).port;
+
+    const muxDir = makeTempDir();
+    tempDirs.push(muxDir);
+    const muxServer = new HolepunchP2PServer({
+      dataDir: muxDir,
+      targetPort: customTargetPort,
+      dhtHost: dhtNetwork.dhtHost,
+      bootstrap: [dhtNetwork.bootstrapAddr],
+      maxStreamWritableBytes: 32 * 1024,
+      maxTotalWritableBytes: 64 * 1024,
+    });
+    activeServers.push(muxServer);
+    await muxServer.start();
+    const muxOffer = muxServer.createPairingOffer();
+
+    const rawPeerKey = deriveEd25519KeypairFromSeed(
+      Uint8Array.from(randomBytes(32)),
+    );
+    const rawPeerConn = await dhtNetwork.connectRaw(
+      muxServer.publicKey,
+      rawPeerKey,
+    );
+    const rawPeerMux = createIsolatedProtomux(rawPeerConn);
+    const authDone = new AsyncSignal<void>();
+    const rawCtrl = rawPeerMux.createChannel({
+      protocol: CTRL_PROTOCOL,
+      unique: true,
+      handshake: safeUintCodec,
+      onopen: () => {
+        rawCtrlAuthReq.send(JSON.stringify({ secret: muxOffer.token.secret }));
+      },
+    });
+    const rawCtrlAuthReq = rawCtrl!.addMessage({ encoding: authCodec });
+    rawCtrl!.addMessage({
+      encoding: authCodec,
+      onmessage: (raw) => {
+        const parsed = JSON.parse(raw) as CtrlAuthResponse;
+        if (parsed.ok) authDone.resolve();
+        else authDone.reject(new Error(parsed.error ?? "auth failed"));
+      },
+    });
+    rawCtrl!.open(PROTOCOL_VERSION);
+    await authDone.wait(10_000, "raw peer auth");
+
+    const tcpOpened = new AsyncSignal<void>();
+    const resetQueue = new AsyncQueue<number>();
+    const rawTcp = rawPeerMux.createChannel({
+      protocol: TCP_MUX_PROTOCOL,
+      unique: true,
+      handshake: safeUintCodec,
+      onopen: () => tcpOpened.resolve(),
+    });
+    const rawOpenMsg = rawTcp!.addMessage({ encoding: safeUintCodec });
+    const rawDataMsg = rawTcp!.addMessage({
+      encoding: createTcpDataFrameCodec(MAX_TCP_FRAME_BYTES),
+    });
+    rawTcp!.addMessage({ encoding: safeUintCodec });
+    rawTcp!.addMessage({
+      encoding: createTcpResetFrameCodec(),
+      onmessage: (frame) => resetQueue.push(frame.streamId),
+    });
+    rawTcp!.addMessage({ encoding: safeUintCodec });
+    rawTcp!.addMessage({ encoding: safeUintCodec });
+    rawTcp!.open(PROTOCOL_VERSION);
+    await tcpOpened.wait(10_000, "raw tcp channel open");
+
+    rawOpenMsg.send(7);
+    expect(await sockEvents.next(5_000, "target socket 7 open")).toBe("open");
+    rawOpenMsg.send(7);
+    expect(await resetQueue.next(5_000, "duplicate streamId reset")).toBe(7);
+    expect(await sockEvents.next(5_000, "target socket 7 closed")).toBe(
+      "close",
+    );
+
+    rawOpenMsg.send(9);
+    expect(await sockEvents.next(5_000, "target socket 9 open")).toBe("open");
+    const floodChunk = randomBytes(48 * 1024);
+    for (let i = 0; i < 6; i += 1) {
+      rawDataMsg.send({ streamId: 9, chunk: floodChunk });
+    }
+    expect(await resetQueue.next(5_000, "backpressure cap reset")).toBe(9);
+    expect(await sockEvents.next(5_000, "target socket 9 closed")).toBe(
+      "close",
+    );
+
+    rawPeerConn.destroy();
+    for (const sock of pausedTargetSockets) {
+      sock.destroy();
+    }
   });
 });

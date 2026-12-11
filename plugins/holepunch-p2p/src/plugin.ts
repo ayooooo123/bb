@@ -1,4 +1,5 @@
 import {
+  assertLoopbackIpv4Host,
   DEFAULT_PAIRING_TOKEN_TTL_MS,
   HolepunchP2PServer,
   type CreatePairingOfferResult,
@@ -14,6 +15,9 @@ import {
 } from "./rpc.js";
 import {
   HOLEPUNCH_P2P_REALTIME_CHANNEL,
+  listDevicesInputSchema,
+  pairRequestSchema,
+  revokeDeviceInputSchema,
   type HolepunchP2PState,
   type HolepunchP2PStatus,
   type ListDevicesInput,
@@ -23,6 +27,8 @@ import {
   type RevokeDeviceInput,
   type RevokeDeviceOutput,
 } from "./types.js";
+
+const BB_P2P_INGRESS_URL_SYMBOL = Symbol.for("bb.holepunchP2p.ingressBaseUrl");
 
 export interface ManagedP2PTransport {
   readonly isListening: boolean;
@@ -45,6 +51,8 @@ export interface ManagedP2PTransport {
 
 export interface HolepunchP2PPluginOptions {
   dataDir?: string;
+  targetBaseUrl?: string;
+  allowDirectLoopbackFallback?: boolean;
   bootstrap?: readonly string[];
   relayThrough?: Uint8Array | null;
   maxConnections?: number;
@@ -70,21 +78,32 @@ function parseBootstrapEnv(raw: string | undefined): string[] | undefined {
   return nodes.length > 0 ? nodes : undefined;
 }
 
-function parseLoopbackTarget(baseUrl: string): { host: string; port: number } {
+function readRegisteredP2PIngressBaseUrl(): string | null {
+  const store = globalThis as Record<symbol, unknown>;
+  const value = store[BB_P2P_INGRESS_URL_SYMBOL];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+export function parseLoopbackTarget(baseUrl: string): {
+  host: "127.0.0.1";
+  port: number;
+} {
   const parsed = new URL(baseUrl);
-  const port =
-    parsed.port.length > 0
-      ? Number.parseInt(parsed.port, 10)
-      : parsed.protocol === "https:"
-        ? 443
-        : 80;
-  if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
-    throw new Error(`Invalid loopback target URL: ${baseUrl}`);
+  if (parsed.protocol !== "http:") {
+    throw new Error(
+      `Invalid loopback target protocol (${parsed.protocol}); expected http:`,
+    );
   }
-  return {
-    host: parsed.hostname === "localhost" ? "127.0.0.1" : parsed.hostname,
-    port,
-  };
+  const host = assertLoopbackIpv4Host(
+    parsed.hostname,
+    "Holepunch P2P target URL host",
+  );
+  const port =
+    parsed.port.length > 0 ? Number.parseInt(parsed.port, 10) : Number.NaN;
+  if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
+    throw new Error(`Invalid loopback target URL port: ${baseUrl}`);
+  }
+  return { host, port };
 }
 
 function waitForAbort(signal: AbortSignal): Promise<void> {
@@ -104,6 +123,7 @@ export function createHolepunchP2PPlugin(
     let state: HolepunchP2PState = "stopped";
     let lastError: string | null = null;
     let startPromise: Promise<ManagedP2PTransport> | null = null;
+    let stopPromise: Promise<void> | null = null;
     let disposed = false;
 
     const createTransport =
@@ -111,9 +131,25 @@ export function createHolepunchP2PPlugin(
       ((serverOptions: HolepunchP2PServerOptions): ManagedP2PTransport =>
         new HolepunchP2PServer(serverOptions));
 
+    function resolveTargetBaseUrl(): string {
+      if (options.targetBaseUrl !== undefined) {
+        return options.targetBaseUrl;
+      }
+      const ingressUrl = readRegisteredP2PIngressBaseUrl();
+      if (ingressUrl !== null) {
+        return ingressUrl;
+      }
+      if (options.allowDirectLoopbackFallback === true) {
+        return bb.server.loopbackBaseUrl;
+      }
+      throw new Error(
+        "Dedicated P2P ingress listener is not registered on this server",
+      );
+    }
+
     function currentTarget(): string {
       try {
-        return bb.server.loopbackBaseUrl;
+        return resolveTargetBaseUrl();
       } catch {
         return "http://127.0.0.1:0";
       }
@@ -145,6 +181,12 @@ export function createHolepunchP2PPlugin(
       if (disposed) {
         throw new Error("Holepunch P2P plugin has been disposed");
       }
+      if (stopPromise !== null) {
+        await stopPromise;
+        if (disposed) {
+          throw new Error("Holepunch P2P plugin has been disposed");
+        }
+      }
       if (transport !== null && transport.isListening) {
         return transport;
       }
@@ -152,64 +194,73 @@ export function createHolepunchP2PPlugin(
         return startPromise;
       }
 
-      startPromise = (async () => {
+      const pending = (async () => {
         state = "starting";
         lastError = null;
         publishStatus();
 
-        const targetUrl = bb.server.loopbackBaseUrl;
-        const { host, port } = parseLoopbackTarget(targetUrl);
-        const dataDir = options.dataDir ?? bb.storage.experimental_directory();
-        const bootstrap =
-          options.bootstrap ?? parseBootstrapEnv(process.env.BB_P2P_BOOTSTRAP);
-
-        const instance = createTransport({
-          dataDir,
-          targetHost: host,
-          targetPort: port,
-          ...(bootstrap === undefined ? {} : { bootstrap }),
-          ...(options.relayThrough === undefined
-            ? {}
-            : { relayThrough: options.relayThrough }),
-          ...(options.maxConnections === undefined
-            ? {}
-            : { maxConnections: options.maxConnections }),
-          ...(options.preAuthTimeoutMs === undefined
-            ? {}
-            : { preAuthTimeoutMs: options.preAuthTimeoutMs }),
-          ...(options.heartbeatIntervalMs === undefined
-            ? {}
-            : { heartbeatIntervalMs: options.heartbeatIntervalMs }),
-          ...(options.now === undefined ? {} : { now: options.now }),
-          logger: {
-            warn: (message) => bb.log.warn(message),
-            info: (message) => bb.log.info(message),
-          },
-          onStateChange: () => {
-            publishStatus();
-          },
-          onPeerAuthenticated: (device) => {
-            bb.log.info(
-              `Holepunch P2P peer connected: ${device.deviceId} (${device.name})`,
-            );
-            publishStatus();
-          },
-          onPeerDisconnected: () => {
-            publishStatus();
-          },
-        });
-
+        let instance: ManagedP2PTransport | null = null;
         try {
+          const targetUrl = resolveTargetBaseUrl();
+          const { host, port } = parseLoopbackTarget(targetUrl);
+          const dataDir =
+            options.dataDir ?? bb.storage.experimental_directory();
+          const bootstrap =
+            options.bootstrap ??
+            parseBootstrapEnv(process.env.BB_P2P_BOOTSTRAP);
+
+          instance = createTransport({
+            dataDir,
+            targetHost: host,
+            targetPort: port,
+            ...(bootstrap === undefined ? {} : { bootstrap }),
+            ...(options.relayThrough === undefined
+              ? {}
+              : { relayThrough: options.relayThrough }),
+            ...(options.maxConnections === undefined
+              ? {}
+              : { maxConnections: options.maxConnections }),
+            ...(options.preAuthTimeoutMs === undefined
+              ? {}
+              : { preAuthTimeoutMs: options.preAuthTimeoutMs }),
+            ...(options.heartbeatIntervalMs === undefined
+              ? {}
+              : { heartbeatIntervalMs: options.heartbeatIntervalMs }),
+            ...(options.now === undefined ? {} : { now: options.now }),
+            logger: {
+              warn: (message) => bb.log.warn(message),
+              info: (message) => bb.log.info(message),
+            },
+            onStateChange: () => {
+              publishStatus();
+            },
+            onPeerAuthenticated: (device) => {
+              bb.log.info(
+                `Holepunch P2P peer connected: ${device.deviceId} (${device.name})`,
+              );
+              publishStatus();
+            },
+            onPeerDisconnected: () => {
+              publishStatus();
+            },
+          });
+
           await instance.start();
         } catch (error) {
-          state = "error";
-          lastError = errorText(error);
-          publishStatus();
+          if (instance !== null) {
+            await instance.stop().catch(() => {});
+          }
+          if (!disposed) {
+            state = "error";
+            lastError = errorText(error);
+            publishStatus();
+          }
           throw error;
         }
 
         if (disposed) {
           await instance.stop().catch(() => {});
+          state = "stopped";
           throw new Error("Holepunch P2P plugin was disposed during startup");
         }
 
@@ -219,22 +270,39 @@ export function createHolepunchP2PPlugin(
         publishStatus();
         return instance;
       })().finally(() => {
-        startPromise = null;
+        if (startPromise === pending) {
+          startPromise = null;
+        }
       });
 
-      return startPromise;
+      startPromise = pending;
+      return pending;
     }
 
-    async function stopTransport(): Promise<void> {
-      const current = transport;
-      transport = null;
-      state = "stopped";
-      if (current !== null) {
-        await current.stop().catch((error: unknown) => {
-          bb.log.warn(`Holepunch P2P stop failed: ${errorText(error)}`);
-        });
+    function stopTransport(): Promise<void> {
+      if (stopPromise !== null) {
+        return stopPromise;
       }
-      publishStatus();
+      const pending = (async () => {
+        if (startPromise !== null) {
+          await startPromise.catch(() => {});
+        }
+        const current = transport;
+        transport = null;
+        state = "stopped";
+        if (current !== null) {
+          await current.stop().catch((error: unknown) => {
+            bb.log.warn(`Holepunch P2P stop failed: ${errorText(error)}`);
+          });
+        }
+        publishStatus();
+      })().finally(() => {
+        if (stopPromise === pending) {
+          stopPromise = null;
+        }
+      });
+      stopPromise = pending;
+      return pending;
     }
 
     async function resolveOptionalAccessCode(
@@ -259,7 +327,8 @@ export function createHolepunchP2PPlugin(
       async status(): Promise<HolepunchP2PStatus> {
         return snapshot();
       },
-      async pair(input: PairRequestInput): Promise<PairingOfferInfo> {
+      async pair(rawInput: PairRequestInput): Promise<PairingOfferInfo> {
+        const input = pairRequestSchema.parse(rawInput);
         const active = await ensureStarted();
         const accessCode = await resolveOptionalAccessCode(input.accessCode);
         const ttlMs =
@@ -281,7 +350,8 @@ export function createHolepunchP2PPlugin(
           accessCodeIncluded: accessCode !== undefined,
         };
       },
-      async devices(input: ListDevicesInput): Promise<ListDevicesOutput> {
+      async devices(rawInput: ListDevicesInput): Promise<ListDevicesOutput> {
+        const input = listDevicesInputSchema.parse(rawInput);
         const current = transport ?? (await ensureStarted());
         return {
           devices: current.listDevices({
@@ -289,7 +359,8 @@ export function createHolepunchP2PPlugin(
           }),
         };
       },
-      async revoke(input: RevokeDeviceInput): Promise<RevokeDeviceOutput> {
+      async revoke(rawInput: RevokeDeviceInput): Promise<RevokeDeviceOutput> {
+        const input = revokeDeviceInputSchema.parse(rawInput);
         const current = transport ?? (await ensureStarted());
         const revoked = current.revokeDevice(input.deviceId);
         if (revoked === null) {

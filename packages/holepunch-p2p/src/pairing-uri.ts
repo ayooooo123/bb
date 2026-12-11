@@ -1,6 +1,16 @@
+import { createPublicKey } from "node:crypto";
+
 export const PAIRING_URI_SCHEME = "bb-p2p";
 const CANONICAL_B64URL_32B_RE = /^[A-Za-z0-9_-]{43}$/u;
 const PAIRING_SECRET_RE = /^[A-Za-z0-9_-]{16,128}$/u;
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+const ED25519_P = (1n << 255n) - 19n;
+const ED25519_D =
+  37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+const ED25519_SQRT_M1 =
+  19681161376707505956807079304988542015446066515923890162744021073123829784752n;
+const ED25519_P_MINUS_5_DIV_8 = (ED25519_P - 5n) / 8n;
 
 export interface PairingUriPayload {
   serverPublicKey: Uint8Array;
@@ -16,13 +26,121 @@ export interface EncodePairingUriInput {
   accessCode?: string;
 }
 
-export function encodePublicKeyBase64Url(publicKey: Uint8Array): string {
+function modP(value: bigint): bigint {
+  const result = value % ED25519_P;
+  return result >= 0n ? result : result + ED25519_P;
+}
+
+function modPow(base: bigint, exp: bigint, modulus: bigint): bigint {
+  let result = 1n;
+  let current = modP(base);
+  let remaining = exp;
+  while (remaining > 0n) {
+    if ((remaining & 1n) === 1n) {
+      result = (result * current) % modulus;
+    }
+    current = (current * current) % modulus;
+    remaining >>= 1n;
+  }
+  return result;
+}
+
+function doubleExtendedPoint(
+  x: bigint,
+  y: bigint,
+  z: bigint,
+): [bigint, bigint, bigint] {
+  const a = modP(x * x);
+  const b = modP(y * y);
+  const c = modP(2n * z * z);
+  const d = modP(-a);
+  const e = modP((x + y) * (x + y) - a - b);
+  const g = modP(d + b);
+  const f = modP(g - c);
+  const h = modP(d - b);
+  return [modP(e * f), modP(g * h), modP(f * g)];
+}
+
+export function isValidEd25519PublicKey(publicKey: Uint8Array): boolean {
+  if (publicKey.byteLength !== 32) {
+    return false;
+  }
+  const signBit = (publicKey[31]! & 0x80) !== 0;
+  let y = 0n;
+  for (let i = 31; i >= 0; i -= 1) {
+    const byte = i === 31 ? publicKey[i]! & 0x7f : publicKey[i]!;
+    y = (y << 8n) | BigInt(byte);
+  }
+  if (y >= ED25519_P) {
+    return false;
+  }
+
+  const y2 = modP(y * y);
+  const u = modP(y2 - 1n);
+  const v = modP(ED25519_D * y2 + 1n);
+  const v2 = modP(v * v);
+  const v3 = modP(v2 * v);
+  const v7 = modP(v3 * v3 * v);
+  let x = modP(
+    u * v3 * modPow(modP(u * v7), ED25519_P_MINUS_5_DIV_8, ED25519_P),
+  );
+
+  const check = modP(v * x * x - u);
+  if (check !== 0n) {
+    const checkNeg = modP(v * x * x + u);
+    if (checkNeg !== 0n) {
+      return false;
+    }
+    x = modP(x * ED25519_SQRT_M1);
+    if (modP(v * x * x - u) !== 0n) {
+      return false;
+    }
+  }
+
+  if (x === 0n && signBit) {
+    return false;
+  }
+  if (((x & 1n) === 1n) !== signBit) {
+    x = modP(ED25519_P - x);
+  }
+
+  let px = x;
+  let py = y;
+  let pz = 1n;
+  for (let i = 0; i < 3; i += 1) {
+    [px, py, pz] = doubleExtendedPoint(px, py, pz);
+  }
+  if (px === 0n) {
+    return false;
+  }
+
+  try {
+    createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(publicKey)]),
+      format: "der",
+      type: "spki",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function assertValidEd25519PublicKey(publicKey: Uint8Array): Uint8Array {
   if (publicKey.byteLength !== 32) {
     throw new Error(
       `Expected 32-byte Ed25519 public key, received ${publicKey.byteLength} bytes`,
     );
   }
-  return Buffer.from(publicKey).toString("base64url");
+  if (!isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Invalid Ed25519 public key point");
+  }
+  return Uint8Array.from(publicKey);
+}
+
+export function encodePublicKeyBase64Url(publicKey: Uint8Array): string {
+  const valid = assertValidEd25519PublicKey(publicKey);
+  return Buffer.from(valid).toString("base64url");
 }
 
 export function decodePublicKeyBase64Url(encoded: string): Uint8Array {
@@ -33,7 +151,7 @@ export function decodePublicKeyBase64Url(encoded: string): Uint8Array {
   if (decoded.byteLength !== 32 || decoded.toString("base64url") !== encoded) {
     throw new Error("Non-canonical base64url Ed25519 public key");
   }
-  return Uint8Array.from(decoded);
+  return assertValidEd25519PublicKey(decoded);
 }
 
 export function encodePairingUri(input: EncodePairingUriInput): string {

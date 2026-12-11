@@ -14,7 +14,7 @@ declare module "protomux" {
   }
 
   export interface ProtomuxMessage<T> {
-    send(value: T): void;
+    send(value: T): boolean;
   }
 
   export interface ProtomuxChannelMessageSpec<T> {
@@ -34,6 +34,7 @@ declare module "protomux" {
 
   export default class Protomux {
     stream: Duplex;
+    constructor(stream: Duplex);
     static from(stream: Duplex): Protomux;
     createChannel(options: {
       protocol: string;
@@ -43,6 +44,7 @@ declare module "protomux" {
       onopen?: (handshake: unknown) => void;
       onclose?: () => void;
       ondestroy?: () => void;
+      ondrain?: () => void;
     }): ProtomuxChannel | null;
     pair(
       options: { protocol: string; id?: Uint8Array | null },
@@ -51,5 +53,7 @@ declare module "protomux" {
     cork(): void;
     uncork(): void;
     destroy(error?: Error): void;
+    protected _safeDestroy(error?: unknown): void;
+    protected _warn(error?: unknown): void;
   }
 }
