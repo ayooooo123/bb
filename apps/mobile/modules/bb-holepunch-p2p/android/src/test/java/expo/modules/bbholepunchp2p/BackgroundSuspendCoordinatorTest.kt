@@ -89,8 +89,9 @@ class BackgroundSuspendCoordinatorTest {
       coordinator.onWorkletStoppedLocked(gen)
     }
 
-    fun enforceDeadlineBeforeStart() = synchronized(lock) {
+    fun enforceDeadlineBeforeStart(): Boolean = synchronized(lock) {
       coordinator.enforceBackgroundDeadlineBeforeStartLocked()
+      coordinator.isSuspendedLocked()
     }
   }
 
@@ -174,8 +175,10 @@ class BackgroundSuspendCoordinatorTest {
     h.clock.advanceBy(15_500L)
     assertFalse(h.coordinator.isNativeSuspended)
 
-    // startTunnel checks deadline under lock -> must suspend synchronously before OP_START_TUNNEL.
-    h.enforceDeadlineBeforeStart()
+    // startTunnel checks deadline under lock -> must suspend synchronously before OP_START_TUNNEL
+    // and report deferred=true via isSuspendedLocked().
+    val deferred = h.enforceDeadlineBeforeStart()
+    assertTrue(deferred)
     assertTrue(h.coordinator.isNativeSuspended)
     assertTrue(pendingTimer.cancelled)
     assertEquals(listOf(LifecycleCommand(1L, 1L)), h.callbacks.suspendCalls)
@@ -358,5 +361,52 @@ class BackgroundSuspendCoordinatorTest {
     )
     assertEquals(0, h.scheduler.activeEntries().size)
     assertTrue(h.coordinator.isNativeSuspended)
+  }
+
+  @Test
+  fun lifecycleTransitionDuringAtomicAttachmentNeverInvertsVisibilityState() {
+    // Case 1: activity stops during attachment while stale snapshot saw foreground -> stays background.
+    val h1 = Harness()
+    h1.coordinator.attachVisibilityObserver {
+      h1.coordinator.onActivityStopped(101, isChangingConfigurations = false)
+      InitialVisibility(startedActivityId = 101, initiallyForeground = true)
+    }
+    assertTrue(h1.coordinator.isInBackground)
+    assertEquals(0, h1.coordinator.startedActivityCount)
+
+    // Starting the worklet in that background state must arm the grace timer.
+    h1.startWorklet()
+    assertEquals(1, h1.scheduler.activeEntries().size)
+    assertEquals(15_000L, h1.scheduler.activeEntries().single().delayMs)
+
+    // Case 2: activity starts during attachment while stale snapshot saw background -> stays foreground.
+    val h2 = Harness()
+    h2.coordinator.attachVisibilityObserver {
+      h2.coordinator.onActivityStarted(202)
+      InitialVisibility(startedActivityId = null, initiallyForeground = false)
+    }
+    assertFalse(h2.coordinator.isInBackground)
+    assertEquals(1, h2.coordinator.startedActivityCount)
+
+    h2.startWorklet()
+    assertEquals(0, h2.scheduler.activeEntries().size)
+    assertEquals(0, h2.callbacks.suspendCalls.size)
+
+    // Case 3: normal atomic attach followed immediately by opposite lifecycle transition.
+    val h3 = Harness()
+    h3.coordinator.attachVisibilityObserver {
+      InitialVisibility(startedActivityId = 303, initiallyForeground = true)
+    }
+    assertFalse(h3.coordinator.isInBackground)
+    h3.startWorklet()
+    assertFalse(h3.enforceDeadlineBeforeStart())
+
+    h3.coordinator.onActivityStopped(303, isChangingConfigurations = false)
+    assertTrue(h3.coordinator.isInBackground)
+    assertEquals(1, h3.scheduler.activeEntries().size)
+
+    h3.coordinator.onActivityStarted(303)
+    assertFalse(h3.coordinator.isInBackground)
+    assertEquals(0, h3.scheduler.activeEntries().size)
   }
 }

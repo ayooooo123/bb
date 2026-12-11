@@ -39,6 +39,7 @@ export interface ActiveP2PTunnel {
   deviceId: string;
   loopbackToken: string;
   status: "ready";
+  workletGeneration?: number;
 }
 
 export interface P2PTunnelClosedEvent {
@@ -60,6 +61,14 @@ interface PendingStartEntry {
   promise: Promise<ActiveP2PTunnel>;
   withPairingSecret: boolean;
   cancelled: boolean;
+  initialWorkletGeneration: number;
+  failedMaxGeneration: number;
+}
+
+function positiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
 }
 
 function parseLoopbackPort(
@@ -348,6 +357,8 @@ export class MobileP2PTunnelController {
       promise: Promise.resolve() as unknown as Promise<ActiveP2PTunnel>,
       withPairingSecret: hasPairingSecret,
       cancelled: false,
+      initialWorkletGeneration: this.engineCursor.workletGeneration,
+      failedMaxGeneration: 0,
     };
 
     const startPromise: Promise<ActiveP2PTunnel> = this.bridge
@@ -359,7 +370,25 @@ export class MobileP2PTunnelController {
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       })
       .then((started: StartedP2PTunnel) => {
-        if (this.disposed || pendingEntry.cancelled) {
+        const startedGen = positiveInt(started.workletGeneration);
+        if (
+          startedGen !== null &&
+          startedGen > this.engineCursor.workletGeneration
+        ) {
+          this.engineCursor.workletGeneration = startedGen;
+        }
+        const effectiveGen =
+          startedGen ??
+          (pendingEntry.initialWorkletGeneration > 0
+            ? pendingEntry.initialWorkletGeneration
+            : this.engineCursor.workletGeneration > 0
+              ? this.engineCursor.workletGeneration
+              : undefined);
+        const failedByFatal =
+          pendingEntry.failedMaxGeneration > 0 &&
+          (effectiveGen === undefined ||
+            effectiveGen <= pendingEntry.failedMaxGeneration);
+        if (this.disposed || pendingEntry.cancelled || failedByFatal) {
           this.bridge.stopTunnel(started.tunnelId);
           throw new Error("MobileP2PTunnelController cancelled start.");
         }
@@ -372,6 +401,9 @@ export class MobileP2PTunnelController {
           deviceId: started.deviceId,
           loopbackToken: started.loopbackToken,
           status: "ready",
+          ...(effectiveGen !== undefined
+            ? { workletGeneration: effectiveGen }
+            : {}),
         };
         const previous = this.activeByPeer.get(serverPublicKey);
         if (previous !== undefined && previous.tunnelId !== started.tunnelId) {
@@ -548,6 +580,62 @@ export class MobileP2PTunnelController {
       this.onNetworkChanged?.();
       return;
     }
+    if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
+      const fatalGen = positiveInt(event.workletGeneration);
+      const fatalSeq = positiveInt(event.lifecycleSeq);
+      if (fatalGen === null && this.engineCursor.workletGeneration > 0) {
+        return;
+      }
+      const affectsCurrentGen =
+        fatalGen === null || fatalGen >= this.engineCursor.workletGeneration;
+      if (affectsCurrentGen) {
+        if (
+          fatalGen !== null &&
+          fatalGen > this.engineCursor.workletGeneration
+        ) {
+          this.engineCursor.workletGeneration = fatalGen;
+        }
+        if (fatalSeq !== null && fatalSeq > this.engineCursor.lifecycleSeq) {
+          this.engineCursor.lifecycleSeq = fatalSeq;
+        }
+        this.clearBackgroundTimer();
+        this.warmedUp = false;
+        this.suspended = false;
+      }
+      if (fatalGen === null) {
+        for (const entry of this.inflightByPeer.values()) {
+          entry.cancelled = true;
+        }
+        this.inflightByPeer.clear();
+      } else {
+        for (const entry of this.inflightByPeer.values()) {
+          if (fatalGen > entry.failedMaxGeneration) {
+            entry.failedMaxGeneration = fatalGen;
+          }
+        }
+      }
+      const evicted: ActiveP2PTunnel[] = [];
+      for (const [peerKey, active] of Array.from(this.activeByPeer.entries())) {
+        const activeGen = positiveInt(active.workletGeneration) ?? 0;
+        if (fatalGen === null || activeGen <= fatalGen) {
+          this.activeByPeer.delete(peerKey);
+          if (this.peerByTunnelId.get(active.tunnelId) === peerKey) {
+            this.peerByTunnelId.delete(active.tunnelId);
+          }
+          evicted.push(active);
+        }
+      }
+      const reason = event.message ?? event.code;
+      for (const active of evicted) {
+        this.emitTunnelClosed({
+          serverPublicKey: active.serverPublicKey,
+          tunnelId: active.tunnelId,
+          ...(reason === undefined ? {} : { reason }),
+          fatal: true,
+        });
+      }
+      return;
+    }
     const order = evaluateEngineEventOrder(this.engineCursor, event);
     if (order === "stale") {
       return;
@@ -569,28 +657,6 @@ export class MobileP2PTunnelController {
       }
       return;
     }
-    if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
-      this.clearBackgroundTimer();
-      this.warmedUp = false;
-      this.suspended = false;
-      for (const entry of this.inflightByPeer.values()) {
-        entry.cancelled = true;
-      }
-      this.inflightByPeer.clear();
-      const evicted = Array.from(this.activeByPeer.values());
-      this.activeByPeer.clear();
-      this.peerByTunnelId.clear();
-      const reason = event.message ?? event.code;
-      for (const active of evicted) {
-        this.emitTunnelClosed({
-          serverPublicKey: active.serverPublicKey,
-          tunnelId: active.tunnelId,
-          ...(reason === undefined ? {} : { reason }),
-          fatal: true,
-        });
-      }
-      return;
-    }
     if (
       event.type === "ready" &&
       typeof event.port === "number" &&
@@ -600,6 +666,7 @@ export class MobileP2PTunnelController {
       if (peerKey !== undefined) {
         const existing = this.activeByPeer.get(peerKey);
         if (existing !== undefined) {
+          const readyGen = positiveInt(event.workletGeneration);
           this.activeByPeer.set(peerKey, {
             ...existing,
             localPort: event.port,
@@ -608,6 +675,7 @@ export class MobileP2PTunnelController {
             deviceId: event.deviceId ?? existing.deviceId,
             loopbackToken: event.loopbackToken ?? existing.loopbackToken,
             status: "ready",
+            ...(readyGen !== null ? { workletGeneration: readyGen } : {}),
           });
         }
       }

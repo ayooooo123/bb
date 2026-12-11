@@ -2139,6 +2139,13 @@ function createWorkletEngine(options) {
     const dialId = nextDialId;
     nextDialId += 1;
     state.activeDialId = dialId;
+    if (state.deferredEmitted) {
+      state.deferredEmitted = false;
+      emitEvent(EVT_TUNNEL_STATUS, state.tunnelId, {
+        status: "connecting",
+        clientPublicKey: clientKeypair.publicKeyB64Url,
+      });
+    }
 
     const isStale = () =>
       state.stopped ||
@@ -2458,13 +2465,14 @@ function createWorkletEngine(options) {
       reconnectAttempts: 0,
       authenticatedOnce: false,
       pendingStart: true,
+      deferredEmitted: desiredSuspended || dhtSuspended,
       stopped: false,
       activeDialId: 0,
     };
     tunnels.set(tunnelId, state);
 
     emitEvent(EVT_TUNNEL_STATUS, tunnelId, {
-      status: "connecting",
+      status: state.deferredEmitted ? "suspended" : "connecting",
       clientPublicKey: clientKeypair.publicKeyB64Url,
     });
 
@@ -2560,6 +2568,9 @@ function createWorkletEngine(options) {
             await dht.suspend();
           }
           for (const state of Array.from(tunnels.values())) {
+            if (state.pendingStart && !state.authenticatedOnce) {
+              state.deferredEmitted = true;
+            }
             emitEvent(EVT_TUNNEL_STATUS, state.tunnelId, {
               status: "suspended",
               ...(state.boundPort > 0 ? { port: state.boundPort } : {}),

@@ -110,6 +110,12 @@ export interface StartedP2PTunnel {
   clientPublicKey: string;
   deviceId: string;
   loopbackToken: string;
+  workletGeneration?: number;
+}
+
+export interface NativeStartTunnelAck {
+  workletGeneration?: number;
+  deferred?: boolean;
 }
 
 export interface NativeBbHolepunchP2pModule {
@@ -122,7 +128,7 @@ export interface NativeBbHolepunchP2pModule {
     pairingSecret: string | null,
     localPort: number,
     deviceName: string | null,
-  ): void;
+  ): NativeStartTunnelAck | void;
   stopTunnel(tunnelId: number): void;
   suspend(): void;
   resume(): void;
@@ -147,10 +153,16 @@ export class BbHolepunchP2pTunnelError extends Error {
   }
 }
 
+function positiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+}
+
 interface PendingTunnelStart {
   tunnelId: number;
   pauseTimer(): void;
-  armTimer(): void;
+  resumeTimer(): void;
   handleEvent(event: P2PTunnelEvent): void;
 }
 
@@ -185,18 +197,43 @@ export function createBbHolepunchP2pClient(
     native?.handlesBackgroundSuspendNatively === true && native.isAvailable();
 
   const updateEngineSuspended = (nextSuspended: boolean): void => {
-    if (engineSuspended === nextSuspended) return;
     engineSuspended = nextSuspended;
     for (const pending of Array.from(pendingStarts)) {
-      if (engineSuspended) {
+      if (nextSuspended) {
         pending.pauseTimer();
       } else {
-        pending.armTimer();
+        pending.resumeTimer();
       }
     }
   };
 
   const handleNativeDispatch = (event: P2PTunnelEvent): void => {
+    if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
+      const fatalGen = positiveInt(event.workletGeneration);
+      const fatalSeq = positiveInt(event.lifecycleSeq);
+      if (fatalGen === null && cursor.workletGeneration > 0) {
+        return;
+      }
+      const affectsCurrentGen =
+        fatalGen === null || fatalGen >= cursor.workletGeneration;
+      if (affectsCurrentGen) {
+        if (fatalGen !== null && fatalGen > cursor.workletGeneration) {
+          cursor.workletGeneration = fatalGen;
+        }
+        if (fatalSeq !== null && fatalSeq > cursor.lifecycleSeq) {
+          cursor.lifecycleSeq = fatalSeq;
+        }
+        updateEngineSuspended(false);
+      }
+      for (const pending of Array.from(pendingStarts)) {
+        pending.handleEvent(event);
+      }
+      for (const listener of Array.from(listeners)) {
+        listener(event);
+      }
+      return;
+    }
+
     const order = evaluateEngineEventOrder(cursor, event);
     if (order === "stale") {
       return;
@@ -211,8 +248,6 @@ export function createBbHolepunchP2pClient(
       ) {
         updateEngineSuspended(false);
       }
-    } else if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
-      updateEngineSuspended(false);
     }
 
     for (const pending of Array.from(pendingStarts)) {
@@ -292,8 +327,10 @@ export function createBbHolepunchP2pClient(
 
       return new Promise<StartedP2PTunnel>((resolve, reject) => {
         let settled = false;
+        let boundWorkletGeneration = cursor.workletGeneration;
+        let deferred = engineSuspended;
         let remainingTimeoutMs = timeoutMs;
-        let timerStartedAt: number | null = null;
+        let deadlineAt: number | null = null;
         let timer: ReturnType<typeof setTimeout> | null = null;
 
         const clearPendingTimer = (): void => {
@@ -301,7 +338,7 @@ export function createBbHolepunchP2pClient(
             clearTimeout(timer);
             timer = null;
           }
-          timerStartedAt = null;
+          deadlineAt = null;
         };
 
         const cleanup = (): void => {
@@ -325,8 +362,8 @@ export function createBbHolepunchP2pClient(
 
         const onTimeout = (): void => {
           timer = null;
-          timerStartedAt = null;
-          if (settled || engineSuspended) return;
+          deadlineAt = null;
+          if (settled || deferred) return;
           try {
             native.stopTunnel(tunnelId);
           } catch {
@@ -341,28 +378,42 @@ export function createBbHolepunchP2pClient(
         };
 
         const armTimer = (): void => {
-          if (settled || engineSuspended || timer !== null) return;
-          timerStartedAt = Date.now();
-          timer = setTimeout(onTimeout, Math.max(0, remainingTimeoutMs));
+          if (settled || deferred || timer !== null) return;
+          const delay = Math.max(0, remainingTimeoutMs);
+          deadlineAt = Date.now() + delay;
+          timer = setTimeout(onTimeout, delay);
         };
 
         const pauseTimer = (): void => {
+          deferred = true;
           if (timer === null) return;
           clearTimeout(timer);
           timer = null;
-          if (timerStartedAt !== null) {
-            const elapsed = Math.max(0, Date.now() - timerStartedAt);
-            remainingTimeoutMs = Math.max(0, remainingTimeoutMs - elapsed);
-            timerStartedAt = null;
+          if (deadlineAt !== null) {
+            remainingTimeoutMs = Math.max(1, deadlineAt - Date.now());
+            deadlineAt = null;
           }
+        };
+
+        const resumeTimer = (): void => {
+          deferred = false;
+          armTimer();
         };
 
         const pendingEntry: PendingTunnelStart = {
           tunnelId,
           pauseTimer,
-          armTimer,
+          resumeTimer,
           handleEvent(event: P2PTunnelEvent) {
             if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
+              const fatalGen = positiveInt(event.workletGeneration);
+              if (
+                fatalGen !== null &&
+                boundWorkletGeneration > 0 &&
+                boundWorkletGeneration > fatalGen
+              ) {
+                return;
+              }
               finishReject(
                 new BbHolepunchP2pTunnelError(
                   event.code ?? "worklet_fatal",
@@ -372,11 +423,38 @@ export function createBbHolepunchP2pClient(
               return;
             }
             if (event.tunnelId !== tunnelId) return;
+            const eventGen = positiveInt(event.workletGeneration);
+            if (
+              eventGen !== null &&
+              boundWorkletGeneration > 0 &&
+              eventGen !== boundWorkletGeneration
+            ) {
+              return;
+            }
+            if (event.type === "status") {
+              if (event.status === "suspended") {
+                pauseTimer();
+                return;
+              }
+              if (event.status === "closed") {
+                finishReject(
+                  new BbHolepunchP2pTunnelError(
+                    event.code ?? "tunnel_closed",
+                    event.reason ||
+                      "Holepunch P2P tunnel closed before becoming ready.",
+                  ),
+                );
+              }
+              return;
+            }
             if (
               event.type === "ready" &&
               typeof event.port === "number" &&
               event.port > 0
             ) {
+              const resolvedGen =
+                eventGen ??
+                (boundWorkletGeneration > 0 ? boundWorkletGeneration : null);
               finishResolve({
                 tunnelId,
                 port: event.port,
@@ -384,6 +462,9 @@ export function createBbHolepunchP2pClient(
                 clientPublicKey: event.clientPublicKey ?? "",
                 deviceId: event.deviceId ?? "",
                 loopbackToken: event.loopbackToken ?? "",
+                ...(resolvedGen !== null
+                  ? { workletGeneration: resolvedGen }
+                  : {}),
               });
               return;
             }
@@ -394,35 +475,48 @@ export function createBbHolepunchP2pClient(
                   event.message ?? "Failed to open Holepunch P2P tunnel.",
                 ),
               );
-              return;
-            }
-            if (event.type === "status" && event.status === "closed") {
-              finishReject(
-                new BbHolepunchP2pTunnelError(
-                  event.code ?? "tunnel_closed",
-                  event.reason ||
-                    "Holepunch P2P tunnel closed before becoming ready.",
-                ),
-              );
             }
           },
         };
 
         pendingStarts.add(pendingEntry);
-        armTimer();
 
         try {
-          native.startTunnel(
+          const ack = native.startTunnel(
             tunnelId,
             input.serverPublicKey,
             input.pairingSecret ?? null,
             input.localPort,
             input.deviceName ?? null,
           );
+          if (ack && typeof ack === "object") {
+            const prevGen = cursor.workletGeneration;
+            const ackGen = positiveInt(ack.workletGeneration);
+            if (ackGen !== null) {
+              boundWorkletGeneration = ackGen;
+              if (ackGen > cursor.workletGeneration) {
+                cursor.workletGeneration = ackGen;
+              }
+            }
+            if (typeof ack.deferred === "boolean") {
+              deferred = ack.deferred;
+              if (ackGen !== null && ackGen > prevGen) {
+                engineSuspended = ack.deferred;
+              }
+            } else if (ackGen !== null && ackGen > prevGen) {
+              engineSuspended = false;
+              deferred = false;
+            }
+          }
         } catch (error) {
           finishReject(
             error instanceof Error ? error : new Error(String(error)),
           );
+          return;
+        }
+
+        if (!settled && !deferred) {
+          armTimer();
         }
       });
     },

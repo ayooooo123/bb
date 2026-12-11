@@ -42,6 +42,7 @@ export interface StartedP2PTunnel {
   clientPublicKey: string;
   deviceId: string;
   loopbackToken: string;
+  workletGeneration?: number;
 }
 
 export interface BbHolepunchP2pBridge {

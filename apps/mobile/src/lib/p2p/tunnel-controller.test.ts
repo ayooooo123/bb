@@ -274,15 +274,19 @@ describe("MobileP2PTunnelController", () => {
     expect(appState.listenerCount()).toBe(0);
   });
 
-  it("defers background suspend/resume to native Kotlin without implicit JS resume, ignores stale/per-tunnel events, and ignores stale-generation fatals", async () => {
+  it("defers background suspend/resume to native Kotlin without implicit JS resume, ignores stale/per-tunnel events, and retires only old-generation tunnels on late fatal", async () => {
     const fake = createFakeBridge(true, {
       handlesBackgroundSuspendNatively: true,
     });
+    const closedEvents: Array<{ peer: string; tunnelId: number }> = [];
     const appState = createFakeAppState();
     const controller = createMobileP2PTunnelController({
       bridge: fake.bridge,
       appState,
       suspendGraceMs: 12_000,
+    });
+    controller.onTunnelClosed((evt) => {
+      closedEvents.push({ peer: evt.serverPublicKey, tunnelId: evt.tunnelId });
     });
 
     expect(fake.configuredGraceMsCalls).toEqual([12_000]);
@@ -300,6 +304,7 @@ describe("MobileP2PTunnelController", () => {
       serverPublicKey: SAMPLE_SERVER_KEY,
     });
     expect(active1.tunnelId).toBe(1);
+    expect(active1.workletGeneration).toBe(1);
     expect(fake.resumes).toBe(0);
 
     appState.emit("background");
@@ -344,8 +349,9 @@ describe("MobileP2PTunnelController", () => {
     appState.emit("active");
     expect(fake.resumes).toBe(0);
 
+    const peerC = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
     await controller.ensureTunnel({
-      serverPublicKey: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+      serverPublicKey: peerC,
     });
     expect(fake.resumes).toBe(0);
 
@@ -374,23 +380,37 @@ describe("MobileP2PTunnelController", () => {
     });
     expect(controller.isSuspended).toBe(false);
 
+    const peerD = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
     fake.emitEvent({
       type: "worklet-ready",
       tunnelId: 0,
       status: "ready",
       workletGeneration: 2,
     });
+    const activeGen2 = await controller.ensureTunnel({
+      serverPublicKey: peerD,
+    });
+    expect(activeGen2.workletGeneration).toBe(2);
+
     fake.emitEvent({
       type: "error",
       tunnelId: 0,
       status: "error",
       code: "worklet_ipc_closed",
-      message: "stale gen 1 fatal",
+      message: "late gen 1 fatal",
       fatal: true,
       workletGeneration: 1,
       lifecycleSeq: 99,
     });
-    expect(controller.getActiveTunnel(SAMPLE_SERVER_KEY)?.tunnelId).toBe(1);
+    expect(controller.getActiveTunnel(SAMPLE_SERVER_KEY)).toBeNull();
+    expect(controller.getActiveTunnel(peerC)).toBeNull();
+    expect(controller.getActiveTunnel(peerD)?.tunnelId).toBe(
+      activeGen2.tunnelId,
+    );
+    expect(closedEvents).toEqual([
+      { peer: SAMPLE_SERVER_KEY, tunnelId: 1 },
+      { peer: peerC, tunnelId: 2 },
+    ]);
 
     controller.suspend();
     controller.suspend();
@@ -403,6 +423,284 @@ describe("MobileP2PTunnelController", () => {
 
     controller.dispose();
     expect(appState.listenerCount()).toBe(0);
+  });
+
+  it("preserves synchronous gen-2 starts when gen-1 fatal arrives before worklet-ready(gen=2) and evicts dead gen-1 endpoints on late fatal", async () => {
+    const listeners = new Set<(event: P2PTunnelEvent) => void>();
+    const stoppedIds: number[] = [];
+    let activeGen = 1;
+    const emit = (event: P2PTunnelEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    const fakeNative: NativeBbHolepunchP2pModule = {
+      handlesBackgroundSuspendNatively: true,
+      isAvailable: () => true,
+      warmup() {},
+      startTunnel() {
+        return { workletGeneration: activeGen, deferred: false };
+      },
+      stopTunnel(tunnelId) {
+        stoppedIds.push(tunnelId);
+      },
+      suspend() {},
+      resume() {},
+      networkChanged() {},
+      setRelayThrough() {},
+      setBackgroundSuspendGraceMs() {},
+      addListener(_name, listener) {
+        listeners.add(listener);
+        return {
+          remove() {
+            listeners.delete(listener);
+          },
+        };
+      },
+    };
+
+    const client = createBbHolepunchP2pClient(fakeNative);
+    const closed: Array<{ peer: string; tunnelId: number }> = [];
+    const controller = createMobileP2PTunnelController({
+      bridge: {
+        isAvailable: () => client.isAvailable(),
+        get handlesBackgroundSuspendNatively() {
+          return client.handlesBackgroundSuspendNatively();
+        },
+        setBackgroundSuspendGraceMs: (ms) =>
+          client.setBackgroundSuspendGraceMs(ms),
+        warmup: () => client.warmup(),
+        startTunnel: (input) => client.startTunnel(input),
+        stopTunnel: (id) => client.stopTunnel(id),
+        suspend: () => client.suspend(),
+        resume: () => client.resume(),
+        networkChanged: () => client.networkChanged(),
+        onTunnelEvent: (listener) => client.onTunnelEvent(listener),
+      },
+    });
+    controller.onTunnelClosed((evt) => {
+      closed.push({ peer: evt.serverPublicKey, tunnelId: evt.tunnelId });
+    });
+
+    const peerA = SAMPLE_SERVER_KEY;
+    const peerB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const peerC = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+
+    const pGen1 = controller.ensureTunnel({
+      serverPublicKey: peerA,
+      localPort: 52_001,
+    });
+    emit({
+      type: "ready",
+      tunnelId: 1,
+      status: "ready",
+      workletGeneration: 1,
+      port: 52_001,
+      clientPublicKey: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+      deviceId: "dev_1",
+      loopbackToken: "tok_1",
+    });
+    const activeGen1 = await pGen1;
+    expect(activeGen1.workletGeneration).toBe(1);
+
+    activeGen = 2;
+    const pGen2BeforeReady = controller.ensureTunnel({
+      serverPublicKey: peerB,
+      localPort: 52_002,
+      timeoutMs: 10_000,
+    });
+
+    emit({
+      type: "error",
+      tunnelId: 0,
+      status: "error",
+      code: "worklet_ipc_closed",
+      message: "gen 1 died before gen 2 worklet-ready",
+      fatal: true,
+      workletGeneration: 1,
+      lifecycleSeq: 2,
+    });
+    expect(controller.getActiveTunnel(peerA)).toBeNull();
+    expect(closed).toEqual([{ peer: peerA, tunnelId: 1 }]);
+
+    emit({
+      type: "worklet-ready",
+      tunnelId: 0,
+      status: "ready",
+      workletGeneration: 2,
+    });
+    emit({
+      type: "ready",
+      tunnelId: 2,
+      status: "ready",
+      workletGeneration: 2,
+      port: 52_002,
+      clientPublicKey: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+      deviceId: "dev_2",
+      loopbackToken: "tok_2",
+    });
+    const activeGen2 = await pGen2BeforeReady;
+    expect(activeGen2.tunnelId).toBe(2);
+    expect(activeGen2.workletGeneration).toBe(2);
+    expect(controller.getActiveTunnel(peerB)?.tunnelId).toBe(2);
+
+    activeGen = 3;
+    emit({
+      type: "worklet-ready",
+      tunnelId: 0,
+      status: "ready",
+      workletGeneration: 3,
+    });
+    const pGen3 = controller.ensureTunnel({
+      serverPublicKey: peerC,
+      localPort: 52_003,
+    });
+    emit({
+      type: "ready",
+      tunnelId: 3,
+      status: "ready",
+      workletGeneration: 3,
+      port: 52_003,
+      clientPublicKey: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+      deviceId: "dev_3",
+      loopbackToken: "tok_3",
+    });
+    const activeGen3 = await pGen3;
+    expect(activeGen3.workletGeneration).toBe(3);
+
+    emit({
+      type: "error",
+      tunnelId: 0,
+      status: "error",
+      code: "worklet_ipc_closed",
+      message: "late gen 2 fatal after gen 3 ready",
+      fatal: true,
+      workletGeneration: 2,
+      lifecycleSeq: 5,
+    });
+    expect(controller.getActiveTunnel(peerB)).toBeNull();
+    expect(controller.getActiveTunnel(peerC)?.tunnelId).toBe(3);
+    expect(closed).toEqual([
+      { peer: peerA, tunnelId: 1 },
+      { peer: peerB, tunnelId: 2 },
+    ]);
+    expect(stoppedIds).toEqual([]);
+
+    controller.dispose();
+    client.dispose();
+  });
+
+  it("defers startTunnel timeout before async suspended ack when native returns deferred=true and preserves remaining budget across suspend/resume cycles", async () => {
+    const listeners = new Set<(event: P2PTunnelEvent) => void>();
+    const stoppedIds: number[] = [];
+    let nextDeferred = true;
+    const emit = (event: P2PTunnelEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    const fakeNative: NativeBbHolepunchP2pModule = {
+      handlesBackgroundSuspendNatively: true,
+      isAvailable: () => true,
+      warmup() {},
+      startTunnel() {
+        return { workletGeneration: 2, deferred: nextDeferred };
+      },
+      stopTunnel(tunnelId) {
+        stoppedIds.push(tunnelId);
+      },
+      suspend() {},
+      resume() {},
+      networkChanged() {},
+      setRelayThrough() {},
+      setBackgroundSuspendGraceMs() {},
+      addListener(_name, listener) {
+        listeners.add(listener);
+        return {
+          remove() {
+            listeners.delete(listener);
+          },
+        };
+      },
+    };
+
+    const client = createBbHolepunchP2pClient(fakeNative);
+
+    const pOverdue = client.startTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      localPort: 53_001,
+      timeoutMs: 5_000,
+    });
+    const pOverdueRejection = expect(pOverdue).rejects.toThrow(/Timed out/u);
+
+    vi.advanceTimersByTime(30_000);
+    expect(stoppedIds).toEqual([]);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "suspended",
+      workletGeneration: 2,
+      lifecycleSeq: 1,
+    });
+    vi.advanceTimersByTime(60_000);
+    expect(stoppedIds).toEqual([]);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "active",
+      workletGeneration: 2,
+      lifecycleSeq: 2,
+    });
+    vi.advanceTimersByTime(2_000);
+    expect(stoppedIds).toEqual([]);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "suspended",
+      workletGeneration: 2,
+      lifecycleSeq: 3,
+    });
+    vi.advanceTimersByTime(60_000);
+    expect(stoppedIds).toEqual([]);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "active",
+      workletGeneration: 2,
+      lifecycleSeq: 4,
+    });
+    vi.advanceTimersByTime(2_999);
+    expect(stoppedIds).toEqual([]);
+
+    vi.advanceTimersByTime(1);
+    await pOverdueRejection;
+    expect(stoppedIds).toEqual([1]);
+
+    nextDeferred = true;
+    const pPreempted = client.startTunnel({
+      serverPublicKey: SAMPLE_SERVER_KEY,
+      localPort: 53_002,
+      timeoutMs: 4_000,
+    });
+    const pPreemptedRejection =
+      expect(pPreempted).rejects.toThrow(/Timed out/u);
+    vi.advanceTimersByTime(20_000);
+    expect(stoppedIds).toEqual([1]);
+
+    emit({
+      type: "status",
+      tunnelId: 0,
+      status: "active",
+      workletGeneration: 2,
+      lifecycleSeq: 5,
+    });
+    vi.advanceTimersByTime(3_999);
+    expect(stoppedIds).toEqual([1]);
+    vi.advanceTimersByTime(1);
+    await pPreemptedRejection;
+    expect(stoppedIds).toEqual([1, 2]);
+
+    client.dispose();
   });
 
   it("pauses startTunnel timeout while engine is suspended and ignores stale-generation fatals in BbHolepunchP2pClient", async () => {

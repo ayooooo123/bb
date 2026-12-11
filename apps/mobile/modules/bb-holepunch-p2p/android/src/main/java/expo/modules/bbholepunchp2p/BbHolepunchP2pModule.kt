@@ -1,7 +1,6 @@
 package expo.modules.bbholepunchp2p
 
 import android.app.Activity
-import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
@@ -12,6 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.CoroutineScope
@@ -54,6 +54,7 @@ class BbHolepunchP2pModule : Module() {
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var registeredApplication: Application? = null
   private var activityLifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
+  private var destroyed: Boolean = false
   private val hasSeenInitialNetwork = AtomicBoolean(false)
 
   private val backgroundSuspendCoordinator: BackgroundSuspendCoordinator =
@@ -165,7 +166,13 @@ class BbHolepunchP2pModule : Module() {
       synchronized(lock) {
         ensureStartedLocked(context)
         backgroundSuspendCoordinator.enforceBackgroundDeadlineBeforeStartLocked()
+        val workletGeneration = backgroundSuspendCoordinator.currentWorkletGeneration
+        val deferred = backgroundSuspendCoordinator.isSuspendedLocked()
         sendIpcFrameLocked(OP_START_TUNNEL, tunnelId, payloadBytes)
+        mapOf(
+          "workletGeneration" to workletGeneration.toDouble(),
+          "deferred" to deferred
+        )
       }
     }
 
@@ -203,6 +210,9 @@ class BbHolepunchP2pModule : Module() {
     }
 
     OnDestroy {
+      synchronized(lock) {
+        destroyed = true
+      }
       unregisterActivityLifecycleCallbacks()
       backgroundSuspendCoordinator.destroy()
       timerScope.cancel()
@@ -217,81 +227,80 @@ class BbHolepunchP2pModule : Module() {
       .toByteArray(StandardCharsets.UTF_8)
   }
 
-  private fun isProcessInForeground(): Boolean {
-    return runCatching {
-      val info = ActivityManager.RunningAppProcessInfo()
-      ActivityManager.getMyMemoryState(info)
-      info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
-    }.getOrDefault(false)
-  }
-
-  private fun isActivityCurrentlyStarted(activity: Activity): Boolean {
-    if (activity.isFinishing || activity.isDestroyed) {
-      return false
-    }
-    val lifecycleOwner = activity as? LifecycleOwner ?: return true
-    if (Looper.myLooper() == Looper.getMainLooper()) {
-      return lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-    }
-    val latch = CountDownLatch(1)
-    var started = false
-    Handler(Looper.getMainLooper()).post {
-      started = !activity.isFinishing &&
-        !activity.isDestroyed &&
-        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-      latch.countDown()
-    }
-    val completed = runCatching {
-      latch.await(MAIN_THREAD_VISIBILITY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-    }.getOrDefault(false)
-    return if (completed) started else isProcessInForeground()
-  }
-
-  private fun resolveInitialVisibility(): Pair<Int?, Boolean> {
+  private fun sampleInitialVisibilityOnMainThread(): InitialVisibility {
     val currentActivity = appContext.currentActivity
-    if (currentActivity != null) {
-      return if (isActivityCurrentlyStarted(currentActivity)) {
-        System.identityHashCode(currentActivity) to true
+    if (currentActivity != null && !currentActivity.isFinishing && !currentActivity.isDestroyed) {
+      val lifecycleOwner = currentActivity as? LifecycleOwner
+      val started = lifecycleOwner?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED)
+        ?: runCatching {
+          ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }.getOrDefault(false)
+      return if (started) {
+        InitialVisibility(System.identityHashCode(currentActivity), true)
       } else {
-        null to false
+        InitialVisibility(null, false)
       }
     }
-    return null to isProcessInForeground()
+    val processForeground = runCatching {
+      ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }.getOrDefault(false)
+    return InitialVisibility(null, processForeground)
   }
 
   private fun ensureActivityLifecycleRegistered(context: Context) {
-    val alreadyRegistered = synchronized(lock) { activityLifecycleCallbacks != null }
-    if (alreadyRegistered) return
+    val shouldSkip = synchronized(lock) { destroyed || activityLifecycleCallbacks != null }
+    if (shouldSkip) return
     val app = context.applicationContext as? Application ?: return
-    val (startedActivityId, initiallyForeground) = resolveInitialVisibility()
-    synchronized(lock) {
-      if (activityLifecycleCallbacks != null) return
-      backgroundSuspendCoordinator.seedInitialVisibility(startedActivityId, initiallyForeground)
-      val callbacks = object : Application.ActivityLifecycleCallbacks {
-        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+    val attachOnMainThread = {
+      synchronized(lock) {
+        if (!destroyed && activityLifecycleCallbacks == null) {
+          val callbacks = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
 
-        override fun onActivityStarted(activity: Activity) {
-          backgroundSuspendCoordinator.onActivityStarted(System.identityHashCode(activity))
+            override fun onActivityStarted(activity: Activity) {
+              backgroundSuspendCoordinator.onActivityStarted(System.identityHashCode(activity))
+            }
+
+            override fun onActivityResumed(activity: Activity) = Unit
+
+            override fun onActivityPaused(activity: Activity) = Unit
+
+            override fun onActivityStopped(activity: Activity) {
+              backgroundSuspendCoordinator.onActivityStopped(
+                System.identityHashCode(activity),
+                activity.isChangingConfigurations
+              )
+            }
+
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+            override fun onActivityDestroyed(activity: Activity) = Unit
+          }
+          backgroundSuspendCoordinator.attachVisibilityObserver {
+            app.registerActivityLifecycleCallbacks(callbacks)
+            registeredApplication = app
+            activityLifecycleCallbacks = callbacks
+            sampleInitialVisibilityOnMainThread()
+          }
         }
-
-        override fun onActivityResumed(activity: Activity) = Unit
-
-        override fun onActivityPaused(activity: Activity) = Unit
-
-        override fun onActivityStopped(activity: Activity) {
-          backgroundSuspendCoordinator.onActivityStopped(
-            System.identityHashCode(activity),
-            activity.isChangingConfigurations
-          )
-        }
-
-        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-
-        override fun onActivityDestroyed(activity: Activity) = Unit
       }
-      app.registerActivityLifecycleCallbacks(callbacks)
-      registeredApplication = app
-      activityLifecycleCallbacks = callbacks
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      attachOnMainThread()
+      return
+    }
+    val latch = CountDownLatch(1)
+    val posted = Handler(Looper.getMainLooper()).post {
+      try {
+        attachOnMainThread()
+      } finally {
+        latch.countDown()
+      }
+    }
+    if (posted) {
+      runCatching {
+        latch.await(MAIN_THREAD_VISIBILITY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      }
     }
   }
 

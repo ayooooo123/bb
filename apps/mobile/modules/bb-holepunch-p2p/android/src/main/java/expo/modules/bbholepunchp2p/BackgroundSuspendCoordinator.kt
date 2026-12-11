@@ -19,6 +19,11 @@ internal interface BackgroundSuspendCallbacks {
   fun sendResume(workletGeneration: Long, lifecycleSeq: Long): Boolean
 }
 
+internal data class InitialVisibility(
+  val startedActivityId: Int?,
+  val initiallyForeground: Boolean
+)
+
 /**
  * Pure-Kotlin state machine coordinating the Android background P2P suspend grace timer.
  *
@@ -75,35 +80,51 @@ internal class BackgroundSuspendCoordinator(
   }
 
   /**
+   * Atomically registers the platform visibility observer and seeds initial visibility under [lock].
+   * Intended to run on the Android main thread so no activity lifecycle callback can interleave
+   * between observer registration and visibility sampling.
+   */
+  fun attachVisibilityObserver(registerAndSample: () -> InitialVisibility) {
+    synchronized(lock) {
+      val initial = registerAndSample()
+      seedInitialVisibilityLocked(initial.startedActivityId, initial.initiallyForeground)
+    }
+  }
+
+  /**
    * Seeds initial process/activity visibility on cold attach unless live ActivityLifecycleCallbacks
    * have already been observed.
    */
   fun seedInitialVisibility(startedActivityId: Int?, initiallyForeground: Boolean) {
     synchronized(lock) {
-      if (hasObservedActivityCallback) {
-        return
+      seedInitialVisibilityLocked(startedActivityId, initiallyForeground)
+    }
+  }
+
+  private fun seedInitialVisibilityLocked(startedActivityId: Int?, initiallyForeground: Boolean) {
+    if (hasObservedActivityCallback) {
+      return
+    }
+    if (startedActivityId != null) {
+      startedActivityIds.add(startedActivityId)
+      configChangeInProgress = false
+      cancelConfigChangeFallbackLocked()
+      inBackground = false
+      backgroundEnteredAtMs = null
+    } else if (!initiallyForeground) {
+      startedActivityIds.clear()
+      configChangeInProgress = false
+      cancelConfigChangeFallbackLocked()
+      if (!inBackground) {
+        inBackground = true
+        backgroundEnteredAtMs = clock.nowMs()
       }
-      if (startedActivityId != null) {
-        startedActivityIds.add(startedActivityId)
-        configChangeInProgress = false
-        cancelConfigChangeFallbackLocked()
-        inBackground = false
-        backgroundEnteredAtMs = null
-      } else if (!initiallyForeground) {
-        startedActivityIds.clear()
-        configChangeInProgress = false
-        cancelConfigChangeFallbackLocked()
-        if (!inBackground) {
-          inBackground = true
-          backgroundEnteredAtMs = clock.nowMs()
-        }
-        reconcileBackgroundDeadlineLocked()
-      } else {
-        configChangeInProgress = false
-        cancelConfigChangeFallbackLocked()
-        inBackground = false
-        backgroundEnteredAtMs = null
-      }
+      reconcileBackgroundDeadlineLocked()
+    } else {
+      configChangeInProgress = false
+      cancelConfigChangeFallbackLocked()
+      inBackground = false
+      backgroundEnteredAtMs = null
     }
   }
 
@@ -179,6 +200,13 @@ internal class BackgroundSuspendCoordinator(
     }
     return newGen
   }
+
+  /**
+   * Must be invoked under [lock]. Returns whether the active worklet is currently suspended
+   * (natively or via explicit JS suspend), so `startTunnel` can report `deferred = true`
+   * synchronously before waiting for the async worklet acknowledgement.
+   */
+  fun isSuspendedLocked(): Boolean = nativeSuspended || jsSuspended
 
   /**
    * Must be invoked under [lock] immediately before enqueuing `OP_START_TUNNEL` so an overdue
