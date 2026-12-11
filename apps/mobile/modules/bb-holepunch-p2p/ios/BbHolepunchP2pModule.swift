@@ -4,6 +4,9 @@ public class BbHolepunchP2pModule: Module {
   public func definition() -> ModuleDefinition {
     Name("BbHolepunchP2p")
     Events("onTunnelEvent")
+    Constant("handlesBackgroundSuspendNatively") {
+      return false
+    }
 
     Function("isAvailable") { () -> Bool in
       return false

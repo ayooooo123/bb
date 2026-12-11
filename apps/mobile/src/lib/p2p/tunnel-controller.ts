@@ -1,3 +1,8 @@
+import {
+  createEngineLifecycleCursor,
+  evaluateEngineEventOrder,
+  type EngineLifecycleCursor,
+} from "../../../modules/bb-holepunch-p2p/client";
 import type { AppStateLike } from "../realtime/app-state";
 import {
   P2P_LOOPBACK_TOKEN_HEADER,
@@ -13,6 +18,7 @@ import {
 } from "./deterministic-port";
 
 export const BACKGROUND_SUSPEND_GRACE_MS = 15_000;
+export const MAX_BACKGROUND_SUSPEND_GRACE_MS = 86_400_000;
 const MAX_LOOPBACK_REDIRECTS = 10;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -33,6 +39,7 @@ export interface ActiveP2PTunnel {
   deviceId: string;
   loopbackToken: string;
   status: "ready";
+  workletGeneration?: number;
 }
 
 export interface P2PTunnelClosedEvent {
@@ -54,6 +61,14 @@ interface PendingStartEntry {
   promise: Promise<ActiveP2PTunnel>;
   withPairingSecret: boolean;
   cancelled: boolean;
+  initialWorkletGeneration: number;
+  failedMaxGeneration: number;
+}
+
+function positiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
 }
 
 function parseLoopbackPort(
@@ -219,15 +234,30 @@ export class MobileP2PTunnelController {
   private readonly eventSubscription: { remove(): void };
   private appStateSubscription: { remove(): void } | null = null;
   private backgroundTimer: ReturnType<typeof setTimeout> | null = null;
+  private nativeGraceSynced = false;
+  private readonly engineCursor: EngineLifecycleCursor =
+    createEngineLifecycleCursor();
   private warmedUp = false;
   private suspended = false;
   private disposed = false;
 
   constructor(deps: MobileP2PTunnelControllerDeps) {
     this.bridge = deps.bridge;
-    this.suspendGraceMs = deps.suspendGraceMs ?? BACKGROUND_SUSPEND_GRACE_MS;
+    const graceMs = deps.suspendGraceMs ?? BACKGROUND_SUSPEND_GRACE_MS;
+    if (
+      !Number.isInteger(graceMs) ||
+      graceMs < 0 ||
+      graceMs > MAX_BACKGROUND_SUSPEND_GRACE_MS
+    ) {
+      throw new RangeError(
+        `suspendGraceMs must be an integer in range 0..${MAX_BACKGROUND_SUSPEND_GRACE_MS}.`,
+      );
+    }
+    this.suspendGraceMs = graceMs;
     this.onTunnelClosedCallback = deps.onTunnelClosed;
     this.onNetworkChanged = deps.onNetworkChanged;
+
+    this.syncNativeBackgroundSuspendGrace();
 
     this.eventSubscription = this.bridge.onTunnelEvent((event) => {
       this.handleNativeEvent(event);
@@ -250,6 +280,7 @@ export class MobileP2PTunnelController {
     if (this.disposed || this.warmedUp || !this.bridge.isAvailable()) {
       return;
     }
+    this.syncNativeBackgroundSuspendGrace();
     this.warmedUp = true;
     this.bridge.warmup();
   }
@@ -310,10 +341,12 @@ export class MobileP2PTunnelController {
       return inflight.promise;
     }
 
-    this.clearBackgroundTimer();
-    if (this.suspended) {
-      this.suspended = false;
-      this.bridge.resume();
+    if (!this.isBackgroundSuspendManagedNatively()) {
+      this.clearBackgroundTimer();
+      if (this.suspended) {
+        this.suspended = false;
+        this.bridge.resume();
+      }
     }
     this.warmup();
 
@@ -324,6 +357,8 @@ export class MobileP2PTunnelController {
       promise: Promise.resolve() as unknown as Promise<ActiveP2PTunnel>,
       withPairingSecret: hasPairingSecret,
       cancelled: false,
+      initialWorkletGeneration: this.engineCursor.workletGeneration,
+      failedMaxGeneration: 0,
     };
 
     const startPromise: Promise<ActiveP2PTunnel> = this.bridge
@@ -335,7 +370,25 @@ export class MobileP2PTunnelController {
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       })
       .then((started: StartedP2PTunnel) => {
-        if (this.disposed || pendingEntry.cancelled) {
+        const startedGen = positiveInt(started.workletGeneration);
+        if (
+          startedGen !== null &&
+          startedGen > this.engineCursor.workletGeneration
+        ) {
+          this.engineCursor.workletGeneration = startedGen;
+        }
+        const effectiveGen =
+          startedGen ??
+          (pendingEntry.initialWorkletGeneration > 0
+            ? pendingEntry.initialWorkletGeneration
+            : this.engineCursor.workletGeneration > 0
+              ? this.engineCursor.workletGeneration
+              : undefined);
+        const failedByFatal =
+          pendingEntry.failedMaxGeneration > 0 &&
+          (effectiveGen === undefined ||
+            effectiveGen <= pendingEntry.failedMaxGeneration);
+        if (this.disposed || pendingEntry.cancelled || failedByFatal) {
           this.bridge.stopTunnel(started.tunnelId);
           throw new Error("MobileP2PTunnelController cancelled start.");
         }
@@ -348,6 +401,9 @@ export class MobileP2PTunnelController {
           deviceId: started.deviceId,
           loopbackToken: started.loopbackToken,
           status: "ready",
+          ...(effectiveGen !== undefined
+            ? { workletGeneration: effectiveGen }
+            : {}),
         };
         const previous = this.activeByPeer.get(serverPublicKey);
         if (previous !== undefined && previous.tunnelId !== started.tunnelId) {
@@ -442,10 +498,12 @@ export class MobileP2PTunnelController {
       if (state === "background") {
         this.scheduleBackgroundSuspend();
       } else if (state === "active") {
-        this.clearBackgroundTimer();
-        if (this.suspended) {
-          this.suspended = false;
-          this.bridge.resume();
+        if (!this.isBackgroundSuspendManagedNatively()) {
+          this.clearBackgroundTimer();
+          if (this.suspended) {
+            this.suspended = false;
+            this.bridge.resume();
+          }
         }
       }
     });
@@ -476,8 +534,25 @@ export class MobileP2PTunnelController {
     }
   }
 
+  private isBackgroundSuspendManagedNatively(): boolean {
+    return this.bridge.handlesBackgroundSuspendNatively === true;
+  }
+
+  private syncNativeBackgroundSuspendGrace(): void {
+    if (this.nativeGraceSynced || !this.isBackgroundSuspendManagedNatively()) {
+      return;
+    }
+    this.bridge.setBackgroundSuspendGraceMs?.(this.suspendGraceMs);
+    this.nativeGraceSynced = true;
+  }
+
   private scheduleBackgroundSuspend(): void {
-    if (this.disposed || this.suspended || this.backgroundTimer !== null) {
+    if (
+      this.disposed ||
+      this.suspended ||
+      this.backgroundTimer !== null ||
+      this.isBackgroundSuspendManagedNatively()
+    ) {
       return;
     }
     if (!this.warmedUp && this.activeByPeer.size === 0) {
@@ -506,15 +581,50 @@ export class MobileP2PTunnelController {
       return;
     }
     if (event.tunnelId === 0 && event.type === "error" && event.fatal) {
-      this.warmedUp = false;
-      this.suspended = false;
-      for (const entry of this.inflightByPeer.values()) {
-        entry.cancelled = true;
+      const fatalGen = positiveInt(event.workletGeneration);
+      const fatalSeq = positiveInt(event.lifecycleSeq);
+      if (fatalGen === null && this.engineCursor.workletGeneration > 0) {
+        return;
       }
-      this.inflightByPeer.clear();
-      const evicted = Array.from(this.activeByPeer.values());
-      this.activeByPeer.clear();
-      this.peerByTunnelId.clear();
+      const affectsCurrentGen =
+        fatalGen === null || fatalGen >= this.engineCursor.workletGeneration;
+      if (affectsCurrentGen) {
+        if (
+          fatalGen !== null &&
+          fatalGen > this.engineCursor.workletGeneration
+        ) {
+          this.engineCursor.workletGeneration = fatalGen;
+        }
+        if (fatalSeq !== null && fatalSeq > this.engineCursor.lifecycleSeq) {
+          this.engineCursor.lifecycleSeq = fatalSeq;
+        }
+        this.clearBackgroundTimer();
+        this.warmedUp = false;
+        this.suspended = false;
+      }
+      if (fatalGen === null) {
+        for (const entry of this.inflightByPeer.values()) {
+          entry.cancelled = true;
+        }
+        this.inflightByPeer.clear();
+      } else {
+        for (const entry of this.inflightByPeer.values()) {
+          if (fatalGen > entry.failedMaxGeneration) {
+            entry.failedMaxGeneration = fatalGen;
+          }
+        }
+      }
+      const evicted: ActiveP2PTunnel[] = [];
+      for (const [peerKey, active] of Array.from(this.activeByPeer.entries())) {
+        const activeGen = positiveInt(active.workletGeneration) ?? 0;
+        if (fatalGen === null || activeGen <= fatalGen) {
+          this.activeByPeer.delete(peerKey);
+          if (this.peerByTunnelId.get(active.tunnelId) === peerKey) {
+            this.peerByTunnelId.delete(active.tunnelId);
+          }
+          evicted.push(active);
+        }
+      }
       const reason = event.message ?? event.code;
       for (const active of evicted) {
         this.emitTunnelClosed({
@@ -523,6 +633,27 @@ export class MobileP2PTunnelController {
           ...(reason === undefined ? {} : { reason }),
           fatal: true,
         });
+      }
+      return;
+    }
+    const order = evaluateEngineEventOrder(this.engineCursor, event);
+    if (order === "stale") {
+      return;
+    }
+    if (
+      event.tunnelId === 0 &&
+      event.type === "status" &&
+      this.isBackgroundSuspendManagedNatively()
+    ) {
+      if (event.status === "suspended") {
+        this.clearBackgroundTimer();
+        this.suspended = true;
+      } else if (
+        event.status === "active" ||
+        event.status === "reconnecting" ||
+        event.status === "ready"
+      ) {
+        this.suspended = false;
       }
       return;
     }
@@ -535,6 +666,7 @@ export class MobileP2PTunnelController {
       if (peerKey !== undefined) {
         const existing = this.activeByPeer.get(peerKey);
         if (existing !== undefined) {
+          const readyGen = positiveInt(event.workletGeneration);
           this.activeByPeer.set(peerKey, {
             ...existing,
             localPort: event.port,
@@ -543,6 +675,7 @@ export class MobileP2PTunnelController {
             deviceId: event.deviceId ?? existing.deviceId,
             loopbackToken: event.loopbackToken ?? existing.loopbackToken,
             status: "ready",
+            ...(readyGen !== null ? { workletGeneration: readyGen } : {}),
           });
         }
       }

@@ -1469,6 +1469,7 @@ function createWorkletEngine(options) {
     deps,
     bootstrap,
     dhtHost,
+    onDialAttempt,
   } = options;
   const connectTimeoutMs =
     options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
@@ -2004,9 +2005,11 @@ function createWorkletEngine(options) {
       }
     }
     state.localSockets.clear();
+    state.localServerPromise = null;
     if (state.localServer) {
       const srv = state.localServer;
       state.localServer = null;
+      state.boundPort = 0;
       try {
         srv.close(() => {});
       } catch {
@@ -2055,16 +2058,76 @@ function createWorkletEngine(options) {
       ) {
         return;
       }
-      void runLifecycle(() => dialTunnel(state));
+      void runLifecycle(() => dialTunnel(state, { force: true }));
     }, delayMs);
     if (typeof state.reconnectTimer.unref === "function") {
       state.reconnectTimer.unref();
     }
   }
 
-  async function dialTunnel(state) {
+  function ensureLoopbackServer(state) {
+    if (state.stopped || engineDestroyed) {
+      return Promise.reject(new Error("Tunnel stopped"));
+    }
+    if (state.localServer !== null && state.boundPort > 0) {
+      return Promise.resolve(state.boundPort);
+    }
+    if (state.localServerPromise !== null) {
+      return state.localServerPromise;
+    }
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      handleIncomingLocalSocket(state, socket);
+    });
+    const bindPromise = listenLoopback(server, state.requestedPort)
+      .then((boundPort) => {
+        if (
+          state.stopped ||
+          engineDestroyed ||
+          !Number.isInteger(boundPort) ||
+          boundPort <= 0
+        ) {
+          try {
+            server.close(() => {});
+          } catch {
+            void 0;
+          }
+          throw new Error("Loopback bind invalidated");
+        }
+        state.localServer = server;
+        state.boundPort = boundPort;
+        return boundPort;
+      })
+      .catch((error) => {
+        try {
+          server.close(() => {});
+        } catch {
+          void 0;
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (state.localServerPromise === bindPromise) {
+          state.localServerPromise = null;
+        }
+      });
+    state.localServerPromise = bindPromise;
+    return bindPromise;
+  }
+
+  async function dialTunnel(state, options = {}) {
+    const force = options.force === true;
     if (state.stopped || engineDestroyed || dhtSuspended || desiredSuspended) {
       return;
+    }
+    if (
+      !force &&
+      (state.activeDialId !== 0 || (state.tcpMux && state.tcpMux.isOpened))
+    ) {
+      return;
+    }
+
+    if (typeof onDialAttempt === "function") {
+      onDialAttempt(state.tunnelId);
     }
 
     detachRemoteTransport(state);
@@ -2076,6 +2139,13 @@ function createWorkletEngine(options) {
     const dialId = nextDialId;
     nextDialId += 1;
     state.activeDialId = dialId;
+    if (state.deferredEmitted) {
+      state.deferredEmitted = false;
+      emitEvent(EVT_TUNNEL_STATUS, state.tunnelId, {
+        status: "connecting",
+        clientPublicKey: clientKeypair.publicKeyB64Url,
+      });
+    }
 
     const isStale = () =>
       state.stopped ||
@@ -2264,34 +2334,18 @@ function createWorkletEngine(options) {
           .whenOpen()
           .then(async () => {
             if (isStale()) return;
-            if (state.localServer === null) {
-              const server = net.createServer(
-                { allowHalfOpen: true },
-                (socket) => {
-                  handleIncomingLocalSocket(state, socket);
-                },
-              );
-              state.localServer = server;
-              const boundPort = await listenLoopback(
-                server,
-                state.requestedPort,
-              );
-              if (isStale()) {
-                try {
-                  server.close(() => {});
-                } catch {
-                  void 0;
-                }
-                return;
-              }
-              state.boundPort = boundPort;
+            const boundPort = await ensureLoopbackServer(state);
+            if (isStale()) return;
+            if (!Number.isInteger(boundPort) || boundPort <= 0) {
+              failOrReconnect("loopback_bind_failed", false);
+              return;
             }
             if (state.connectTimer !== null) {
               clearTimeout(state.connectTimer);
               state.connectTimer = null;
             }
             emitEvent(EVT_TUNNEL_READY, state.tunnelId, {
-              port: state.boundPort,
+              port: boundPort,
               status: "ready",
               clientPublicKey: clientKeypair.publicKeyB64Url,
               deviceId: state.deviceId,
@@ -2401,6 +2455,7 @@ function createWorkletEngine(options) {
       loopbackToken: mintLoopbackToken(),
       deviceId: "",
       localServer: null,
+      localServerPromise: null,
       localSockets: new Set(),
       conn: null,
       ctrlChannel: null,
@@ -2410,13 +2465,14 @@ function createWorkletEngine(options) {
       reconnectAttempts: 0,
       authenticatedOnce: false,
       pendingStart: true,
+      deferredEmitted: desiredSuspended || dhtSuspended,
       stopped: false,
       activeDialId: 0,
     };
     tunnels.set(tunnelId, state);
 
     emitEvent(EVT_TUNNEL_STATUS, tunnelId, {
-      status: "connecting",
+      status: state.deferredEmitted ? "suspended" : "connecting",
       clientPublicKey: clientKeypair.publicKeyB64Url,
     });
 
@@ -2445,13 +2501,32 @@ function createWorkletEngine(options) {
     });
   }
 
-  function reconnectActiveTunnels() {
+  function reconnectActiveTunnels(options = {}) {
     if (desiredSuspended || dhtSuspended || engineDestroyed) return;
     for (const state of Array.from(tunnels.values())) {
       if (!state.stopped && (state.authenticatedOnce || state.pendingStart)) {
         state.reconnectAttempts = 0;
-        void dialTunnel(state);
+        void dialTunnel(state, options);
       }
+    }
+  }
+
+  function parseLifecycleSeqPayload(rawPayload) {
+    if (!rawPayload || rawPayload.byteLength === 0) return null;
+    try {
+      const parsed = JSON.parse(b4a.toString(rawPayload, "utf8"));
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.lifecycleSeq === "number" &&
+        Number.isInteger(parsed.lifecycleSeq) &&
+        parsed.lifecycleSeq > 0
+      ) {
+        return parsed.lifecycleSeq;
+      }
+      return null;
+    } catch {
+      return null;
     }
   }
 
@@ -2471,15 +2546,19 @@ function createWorkletEngine(options) {
       return;
     }
     if (op === OP_SUSPEND) {
+      const lifecycleSeq = parseLifecycleSeqPayload(payload);
       suspendEpoch += 1;
       desiredSuspended = true;
       for (const state of Array.from(tunnels.values())) {
-        clearTunnelTimers(state);
+        if (state.reconnectTimer !== null) {
+          clearTimeout(state.reconnectTimer);
+          state.reconnectTimer = null;
+        }
       }
       void runLifecycle(async () => {
         if (!desiredSuspended || engineDestroyed) return;
-        saveDhtNodes();
         if (!dhtSuspended) {
+          saveDhtNodes();
           dhtSuspended = true;
           for (const state of Array.from(tunnels.values())) {
             clearTunnelTimers(state);
@@ -2489,6 +2568,9 @@ function createWorkletEngine(options) {
             await dht.suspend();
           }
           for (const state of Array.from(tunnels.values())) {
+            if (state.pendingStart && !state.authenticatedOnce) {
+              state.deferredEmitted = true;
+            }
             emitEvent(EVT_TUNNEL_STATUS, state.tunnelId, {
               status: "suspended",
               ...(state.boundPort > 0 ? { port: state.boundPort } : {}),
@@ -2496,10 +2578,17 @@ function createWorkletEngine(options) {
             });
           }
         }
+        if (desiredSuspended && !engineDestroyed) {
+          emitEvent(EVT_TUNNEL_STATUS, 0, {
+            status: "suspended",
+            ...(lifecycleSeq !== null ? { lifecycleSeq } : {}),
+          });
+        }
       });
       return;
     }
     if (op === OP_RESUME) {
+      const lifecycleSeq = parseLifecycleSeqPayload(payload);
       desiredSuspended = false;
       void runLifecycle(async () => {
         if (desiredSuspended || engineDestroyed) return;
@@ -2510,23 +2599,32 @@ function createWorkletEngine(options) {
           }
           reconnectActiveTunnels();
         } else {
-          if (typeof dht.refresh === "function") {
+          let needsDial = false;
+          for (const state of Array.from(tunnels.values())) {
+            if (
+              !state.stopped &&
+              (state.authenticatedOnce || state.pendingStart) &&
+              state.activeDialId === 0 &&
+              (!state.tcpMux || !state.tcpMux.isOpened)
+            ) {
+              needsDial = true;
+              state.reconnectAttempts = 0;
+              void dialTunnel(state);
+            }
+          }
+          if (needsDial && typeof dht.refresh === "function") {
             try {
               dht.refresh();
             } catch {
               void 0;
             }
           }
-          for (const state of Array.from(tunnels.values())) {
-            if (
-              !state.stopped &&
-              (state.authenticatedOnce || state.pendingStart) &&
-              (!state.tcpMux || !state.tcpMux.isOpened)
-            ) {
-              state.reconnectAttempts = 0;
-              void dialTunnel(state);
-            }
-          }
+        }
+        if (!desiredSuspended && !engineDestroyed) {
+          emitEvent(EVT_TUNNEL_STATUS, 0, {
+            status: "active",
+            ...(lifecycleSeq !== null ? { lifecycleSeq } : {}),
+          });
         }
       });
       return;
@@ -2575,7 +2673,7 @@ function createWorkletEngine(options) {
             }
           }
         }
-        reconnectActiveTunnels();
+        reconnectActiveTunnels({ force: true });
       });
       return;
     }
