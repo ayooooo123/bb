@@ -83,9 +83,22 @@ interface ResolveDesktopUpdateSupportArgs {
   platform: BbDesktopVersionFeedPlatform;
 }
 
+export const BB_ALLOW_UPSTREAM_AUTO_UPDATE_ENV =
+  "BB_ALLOW_UPSTREAM_AUTO_UPDATE";
+
+export function isUpstreamDesktopAutoUpdateAllowed(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return env[BB_ALLOW_UPSTREAM_AUTO_UPDATE_ENV] === "1";
+}
+
 export function resolveDesktopUpdateSupport(
   args: ResolveDesktopUpdateSupportArgs,
 ): DesktopUpdateSupport {
+  if (!isUpstreamDesktopAutoUpdateAllowed(args.env)) {
+    return { autoUpdate: false, versionCheck: false };
+  }
+
   if (args.platform === "macos" || args.platform === "windows") {
     return { autoUpdate: true, versionCheck: true };
   }

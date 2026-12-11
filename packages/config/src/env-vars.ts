@@ -421,12 +421,10 @@ export const DEFAULT_BB_APP_SURFACE = APP_SURFACE_WEB;
 export const DEFAULT_BB_APP_URL = "";
 export const DEFAULT_BB_SERVER_BIND_HOST: ServerBindHost = BB_LOOPBACK_HOST;
 export const DEFAULT_BB_EXTERNAL_URL = "";
-export const DEFAULT_BB_TELEMETRY_URL =
-  "https://getbb.app/api/telemetry/v1/batch";
-export const DEFAULT_BB_TELEMETRY = true;
+export const DEFAULT_BB_TELEMETRY_URL = "";
+export const DEFAULT_BB_TELEMETRY = false;
 export const DEFAULT_BB_DEV_APP_HOST = "";
-export const DEFAULT_BB_MARKETPLACE_URL =
-  "https://getbb.app/marketplace/v2/marketplace.json";
+export const DEFAULT_BB_MARKETPLACE_URL = "";
 export const DEFAULT_BB_FF_PLACEHOLDER = defaultFeatureFlags.placeholder;
 export const DEFAULT_BB_FF_INITIATOR_TELEMETRY =
   defaultFeatureFlags.initiatorTelemetry;

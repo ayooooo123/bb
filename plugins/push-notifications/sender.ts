@@ -106,6 +106,14 @@ export const lastSendOutcomeSchema = z.discriminatedUnion("status", [
 
 export type LastSendOutcome = z.infer<typeof lastSendOutcomeSchema>;
 
+export const BB_ALLOW_EXPO_PUSH_ENV = "BB_ALLOW_EXPO_PUSH";
+
+export function isExpoPushAllowed(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return env[BB_ALLOW_EXPO_PUSH_ENV] === "1";
+}
+
 export const SENT_NOTIFICATION_KIND = "message";
 export const DISMISS_NOTIFICATION_KIND = "dismiss";
 
@@ -240,6 +248,7 @@ export interface CreatePushSenderArgs {
   }): Promise<NotificationLevel>;
   getDeliverySettings(): Promise<DeliverySettings>;
   presence: Presence;
+  env?: NodeJS.ProcessEnv;
   fetch?: PushSenderFetch;
   coalesceMs?: number;
   handoffMs?: number;
@@ -378,6 +387,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     now = Date.now,
   } = args;
   const fetchImpl = args.fetch ?? undiciFetch;
+  const env = args.env ?? process.env;
   const pending = new Map<string, PendingThreadPush>();
   const generations = new Map<string, number>();
   const holds = new Map<string, ReturnType<typeof setTimeout>>();
@@ -691,9 +701,10 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
         channels,
       } satisfies ClientNotification);
     }
-    const rows = deliveryChannels.includes("mobile")
-      ? await subscriptions.list()
-      : [];
+    const rows =
+      deliveryChannels.includes("mobile") && isExpoPushAllowed(env)
+        ? await subscriptions.list()
+        : [];
     if (
       notification.thread !== null &&
       (channels.length > 0 || rows.length > 0)
@@ -749,6 +760,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     bb.realtime.publish(CLIENT_NOTIFICATION_DISMISS_CHANNEL, {
       threadId,
     } satisfies ClientNotificationDismissal);
+    if (!isExpoPushAllowed(env)) return;
     const rows = await subscriptions.list();
     const serverUrl = bb.server.experimental_appUrl;
     const deliveries: Delivery[] = rows.map((subscription) => ({
@@ -824,6 +836,9 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
   }
 
   async function sendBatch(batch: readonly Delivery[]): Promise<BatchResult> {
+    if (!isExpoPushAllowed(env)) {
+      return { sentCount: 0, failure: "Expo push is disabled" };
+    }
     const activeDispatcher = dispatcher;
     if (activeDispatcher === null) {
       return { sentCount: 0, failure: "sender is stopped" };
@@ -958,7 +973,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
   }
 
   async function sweepExpoReceipts(): Promise<void> {
-    if (!running) return;
+    if (!running || !isExpoPushAllowed(env)) return;
     const due = await dueExpoReceipts();
     if (due.length === 0) return;
     const receiptsUrl = new URL(

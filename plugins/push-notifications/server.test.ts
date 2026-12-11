@@ -181,6 +181,7 @@ function pendingQuestion(threadId: string, prompt: string): PendingInteraction {
 
 interface SetupOptions {
   appUrl?: string | null;
+  env?: NodeJS.ProcessEnv;
   expo?: FakeExpo;
   fetch?: PushSenderFetch;
   now?: () => number;
@@ -271,6 +272,7 @@ async function setup(options: SetupOptions = {}) {
     handoffMs: HANDOFF_MS,
     receiptMs: RECEIPT_MS,
     createId: () => `subscription-${nextId++}`,
+    env: options.env ?? { BB_ALLOW_EXPO_PUSH: "1" },
     fetch: options.fetch ?? expo.fetch,
     ...(options.now === undefined ? {} : { now: options.now }),
   })(fake.bb);
@@ -970,6 +972,7 @@ describe("push sender", () => {
 
       reloaded = await host.harness.lifecycle.reload(
         createPushNotificationsPlugin({
+          env: { BB_ALLOW_EXPO_PUSH: "1" },
           fetch: host.expo.fetch,
           now: () => now,
         }),
@@ -2262,6 +2265,90 @@ describe("thread notification levels", () => {
         body: "Worker done again",
       });
     } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("blocks Expo sends, dismissals, and pending receipt polling by default on migrated state while keeping local notifications working", async () => {
+    let now = 2_000_000;
+    const host = await setup({ env: {}, now: () => now });
+    let reloaded: Awaited<
+      ReturnType<typeof host.harness.lifecycle.reload>
+    > | null = null;
+    try {
+      await host.addSubscription("ExponentPushToken[migrated-phone]");
+      await host.bb.storage.kv.set("expo-receipt:migrated-ticket-1", {
+        subscriptionId: "subscription-1",
+        sentAt: now - EXPO_RECEIPT_DELAY_MS - 1_000,
+      });
+
+      const thread = host.setThread({ status: "error" });
+      await host.harness.behavior.emitThreadEvent("thread.failed", {
+        thread,
+        error: "Migrated server failure",
+      });
+      await waitForCoalesce();
+
+      expect(host.clientSignals()).toHaveLength(1);
+      expect(host.clientSignals()[0]?.payload).toMatchObject({
+        threadId: thread.id,
+        channels: ["web", "desktop"],
+      });
+      expect(host.expo.requests).toEqual([]);
+
+      await host.harness.behavior.emitThreadEvent("experimental_thread.read", {
+        thread: { ...thread, lastReadAt: now + 1 },
+      });
+      await waitForCoalesce();
+      expect(host.expo.requests).toEqual([]);
+
+      await host.harness.behavior.runSchedule("expo-receipts");
+      expect(host.expo.receiptRequests).toEqual([]);
+      expect(
+        await host.bb.storage.kv.get("expo-receipt:migrated-ticket-1"),
+      ).toBeDefined();
+
+      reloaded = await host.harness.lifecycle.reload(
+        createPushNotificationsPlugin({
+          coalesceMs: COALESCE_MS,
+          handoffMs: HANDOFF_MS,
+          receiptMs: RECEIPT_MS,
+          env: { BB_ALLOW_EXPO_PUSH: "1" },
+          fetch: host.expo.fetch,
+          now: () => now,
+        }),
+      );
+      const service = reloaded.harness.behavior.runService("push-sender");
+      try {
+        await vi.waitFor(async () => {
+          await reloaded?.harness.behavior.runSchedule("expo-receipts");
+          expect(host.expo.receiptRequests).toHaveLength(1);
+        });
+        expect(host.expo.receiptRequests[0]).toEqual({
+          url: "http://expo.test/getReceipts",
+          ids: ["migrated-ticket-1"],
+        });
+
+        const optedInThread = host.setThread({
+          id: "thread-opted-in",
+          status: "error",
+        });
+        await reloaded.harness.behavior.emitThreadEvent("thread.failed", {
+          thread: optedInThread,
+          error: "Opted-in failure",
+        });
+        await vi.waitFor(() => {
+          expect(host.expo.requests).toHaveLength(1);
+        });
+        expect(alertMessage(host.expo.requests[0]?.[0]).to).toBe(
+          "ExponentPushToken[migrated-phone]",
+        );
+      } finally {
+        service.controller.abort();
+        await service.done;
+      }
+    } finally {
+      await reloaded?.harness.lifecycle.dispose();
       await host.cleanup();
     }
   });

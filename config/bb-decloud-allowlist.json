@@ -1,0 +1,200 @@
+{
+  "entries": [
+    {
+      "file": "apps/app/src/components/settings/release-notes.ts",
+      "pattern": "https://getbb\\.app/changelog",
+      "count": 1,
+      "classification": "ui-link",
+      "reason": "External changelog URL opened only when the user views release notes."
+    },
+    {
+      "file": "apps/app/src/components/tools/PluginDetail.tsx",
+      "pattern": "https://getbb\\.app/marketplace/",
+      "count": 1,
+      "classification": "ui-link",
+      "reason": "External marketplace listing link rendered only on user navigation to plugin detail."
+    },
+    {
+      "file": "apps/desktop/electron-builder.config.json",
+      "pattern": "https://github\\.com/get-bb/bb/releases/download/desktop-latest/",
+      "count": 1,
+      "classification": "upstream-packaging-compat",
+      "reason": "Upstream electron-builder publish manifest; runtime auto-update is disabled by default unless BB_ALLOW_UPSTREAM_AUTO_UPDATE=1."
+    },
+    {
+      "file": "apps/desktop/src/desktop-update-provider.ts",
+      "pattern": "https://github\\.com/get-bb/bb/releases/download/",
+      "count": 1,
+      "classification": "opt-in-gated",
+      "reason": "Desktop release feed URL; resolveDesktopUpdateSupport and shouldEnableDesktopAutoUpdate fail closed unless BB_ALLOW_UPSTREAM_AUTO_UPDATE=1."
+    },
+    {
+      "file": "apps/desktop/src/menu.ts",
+      "pattern": "https://getbb\\.app/uninstall",
+      "count": 1,
+      "classification": "ui-link",
+      "reason": "Manual Help menu uninstall documentation link opened only on user click."
+    },
+    {
+      "file": "apps/mobile/src/data/connect/connect-payload.ts",
+      "pattern": "https://getbb\\.app",
+      "count": 1,
+      "classification": "manual-connect",
+      "reason": "Default connect apex used only if the user explicitly selects legacy bb connect pairing."
+    },
+    {
+      "file": "apps/mobile/src/data/connect/enrollment.ts",
+      "pattern": "getbb\\.app",
+      "count": 1,
+      "classification": "ui-copy",
+      "reason": "Error copy shown only during explicit legacy bb connect enrollment."
+    },
+    {
+      "file": "apps/mobile/src/screens/connect/ConnectEnrollScreen.tsx",
+      "pattern": "getbb\\.app",
+      "count": 3,
+      "classification": "ui-copy",
+      "reason": "Labels on the optional legacy bb connect enrollment screen."
+    },
+    {
+      "file": "apps/mobile/src/screens/connect/ConnectEnrollScreen.tsx",
+      "pattern": "https://bee\\.getbb\\.app",
+      "count": 1,
+      "classification": "ui-copy",
+      "reason": "Example URL placeholder on the optional legacy bb connect enrollment screen."
+    },
+    {
+      "file": "apps/mobile/src/screens/dev/WebViewSpikeScreen.tsx",
+      "pattern": "https://getbb\\.app",
+      "count": 1,
+      "classification": "dev-spike",
+      "reason": "Development-only WebView spike screen default apex URL."
+    },
+    {
+      "file": "apps/mobile/src/screens/settings/AddServerScreen.tsx",
+      "pattern": "getbb\\.app",
+      "count": 1,
+      "classification": "ui-copy",
+      "reason": "Footnote text describing optional legacy bb connect pairing."
+    },
+    {
+      "file": "apps/mobile/src/screens/settings/ServersScreen.tsx",
+      "pattern": "getbb\\.app",
+      "count": 3,
+      "classification": "ui-copy",
+      "reason": "Help copy referencing legacy bb connect dashboard when removing connect profiles."
+    },
+    {
+      "file": "apps/server/src/routes/hosts.ts",
+      "pattern": "getbb\\.app",
+      "count": 2,
+      "classification": "ui-copy",
+      "reason": "Log and error text instructing manual revocation if an optional connect credential cannot be revoked."
+    },
+    {
+      "file": "apps/server/src/services/install/mobile-app-releases.ts",
+      "pattern": "https://github\\.com/get-bb/bb/releases/download/android-testing/latest\\.json",
+      "count": 1,
+      "classification": "opt-in-gated",
+      "reason": "Upstream Android release manifest URL; gated behind BB_ALLOW_UPSTREAM_MOBILE_RELEASES=1."
+    },
+    {
+      "file": "apps/server/src/services/install/mobile-app-releases.ts",
+      "pattern": "https://api\\.github\\.com/repos/get-bb/bb/releases/tags/android-testing",
+      "count": 1,
+      "classification": "opt-in-gated",
+      "reason": "Upstream Android release API metadata URL; gated behind BB_ALLOW_UPSTREAM_MOBILE_RELEASES=1."
+    },
+    {
+      "file": "apps/server/src/services/plugin-catalog/marketplace-manifest.ts",
+      "pattern": "https://getbb\\.app/schemas/marketplace\\.schema\\.json",
+      "count": 1,
+      "classification": "schema-compat",
+      "reason": "Marketplace v1 JSON schema URI constant; never fetched at runtime."
+    },
+    {
+      "file": "apps/server/src/services/plugin-catalog/marketplace-manifest.ts",
+      "pattern": "https://getbb\\.app/schemas/marketplace-v2\\.schema\\.json",
+      "count": 1,
+      "classification": "schema-compat",
+      "reason": "Marketplace v2 JSON schema URI constant; never fetched at runtime."
+    },
+    {
+      "file": "apps/server/src/services/plugin-catalog/marketplace-manifest.ts",
+      "pattern": "https://getbb\\.app/marketplace/v1/marketplace\\.json",
+      "count": 1,
+      "classification": "schema-compat",
+      "reason": "Curated v1 marketplace URL constant; DEFAULT_BB_MARKETPLACE_URL is empty and curated marketplace rows are excluded when empty."
+    },
+    {
+      "file": "apps/server/src/services/plugin-catalog/marketplace-manifest.ts",
+      "pattern": "https://getbb\\.app/marketplace/v2/marketplace\\.json",
+      "count": 1,
+      "classification": "schema-compat",
+      "reason": "Curated v2 marketplace URL constant; DEFAULT_BB_MARKETPLACE_URL is empty and curated marketplace rows are excluded when empty."
+    },
+    {
+      "file": "apps/server/src/services/plugins/collection-manifest.ts",
+      "pattern": "https://getbb\\.app/schemas/plugins\\.schema\\.json",
+      "count": 1,
+      "classification": "schema-compat",
+      "reason": "JSON schema URI constant for plugin collection manifests; never fetched at runtime."
+    },
+    {
+      "file": "apps/server/src/services/system/app-version.ts",
+      "pattern": "https://registry\\.npmjs\\.org/bb-app",
+      "count": 1,
+      "classification": "opt-in-gated",
+      "reason": "Upstream npm version lookup URL; gated behind BB_ALLOW_UPSTREAM_VERSION_CHECK=1."
+    },
+    {
+      "file": "packages/connect-client/src/base-url.ts",
+      "pattern": "https://getbb\\.app",
+      "count": 1,
+      "classification": "manual-connect",
+      "reason": "Connect client production base URL constant used only when legacy bb connect is explicitly invoked."
+    },
+    {
+      "file": "packages/connect-client/src/base-url.ts",
+      "pattern": "https://vibecodethis\\.site",
+      "count": 2,
+      "classification": "manual-connect",
+      "reason": "Connect client staging base URL constants used only when legacy bb connect is explicitly invoked."
+    },
+    {
+      "file": "plugins/mcp-gateway/src/oauth/cli.ts",
+      "pattern": "https://you\\.getbb\\.app",
+      "count": 1,
+      "classification": "ui-copy",
+      "reason": "CLI help text example URL for OAuth callback address."
+    },
+    {
+      "file": "plugins/push-notifications/contract.ts",
+      "pattern": "https://exp\\.host/--/api/v2/push/send",
+      "count": 1,
+      "classification": "opt-in-gated",
+      "reason": "Expo push relay constant gated server-side behind BB_ALLOW_EXPO_PUSH=1 for both push sends and pending receipt polling."
+    }
+  ],
+  "patchSurfaceAllowlist": [
+    "apps/desktop/src/desktop-auto-update.ts",
+    "apps/desktop/src/desktop-update-provider.ts",
+    "apps/desktop/test/desktop-auto-update.test.ts",
+    "apps/desktop/test/desktop-update-provider.test.ts",
+    "apps/mobile/app.config.js",
+    "apps/mobile/app.json",
+    "apps/mobile/src/lib/connection/active-profile-connector.ts",
+    "apps/mobile/src/lib/profiles/profile.ts",
+    "apps/mobile/src/screens/settings/AddServerScreen.tsx",
+    "apps/server/src/services/install/mobile-app-releases.ts",
+    "apps/server/src/services/plugin-catalog/plugin-catalog-service.ts",
+    "apps/server/src/services/plugins/builtin-registry.ts",
+    "apps/server/src/services/system/app-version.ts",
+    "apps/server/test/app/mobile-app-releases.test.ts",
+    "apps/server/test/system/app-version.test.ts",
+    "packages/config/src/env-vars.ts",
+    "plugins/push-notifications/sender.ts",
+    "plugins/push-notifications/server.test.ts",
+    "plugins/push-notifications/server.ts"
+  ]
+}

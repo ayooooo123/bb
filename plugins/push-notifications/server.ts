@@ -42,6 +42,7 @@ import { createPushSubscriptionStore } from "./subscriptions.js";
 interface PushNotificationsPluginOptions {
   coalesceMs?: number;
   createId?: () => string;
+  env?: NodeJS.ProcessEnv;
   fetch?: CreatePushSenderArgs["fetch"];
   handoffMs?: number;
   now?: () => number;
@@ -223,6 +224,7 @@ export function createPushNotificationsPlugin(
       presence,
       getExpoPushUrl: async () => (await settings.get()).expoPushUrl,
       getNotificationLevel: (thread) => preferences.effectiveLevel(thread),
+      ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
       ...(options.coalesceMs === undefined
         ? {}

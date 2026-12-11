@@ -43,12 +43,31 @@ function createStubFetch(
 }
 
 describe("createAppVersionService", () => {
+  const optInEnv = { BB_ALLOW_UPSTREAM_VERSION_CHECK: "1" };
+
+  it("skips upstream npm lookups by default without BB_ALLOW_UPSTREAM_VERSION_CHECK=1", async () => {
+    const calls: FetchCall[] = [];
+    const service = createAppVersionService({
+      sourceCommit: null,
+      installKind: "npm",
+      config: { appVersion: "0.0.5", isDevelopment: false },
+      env: {},
+      fetchImpl: createStubFetch([{ body: { version: "0.0.6" } }], calls),
+      logger: testLogger,
+    });
+    const response = await service.getSystemVersion();
+    expect(response.latestVersion).toBeNull();
+    expect(response.updateAvailable).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
   it("reports the source commit without comparing the checkout to npm", async () => {
     const calls: FetchCall[] = [];
     const service = createAppVersionService({
       sourceCommit: "a".repeat(40),
       installKind: "source",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "9.9.9" } }], calls),
       logger: testLogger,
     });
@@ -65,6 +84,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: true },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.6" } }], calls),
       logger: testLogger,
     });
@@ -88,6 +108,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.6" } }], calls),
       logger: testLogger,
     });
@@ -104,6 +125,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.43.5-nightly.100.1", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch(
         [{ body: { version: "0.43.5-nightly.101.1" } }],
         calls,
@@ -133,6 +155,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.43.5-nightly.100.1", isDevelopment: false },
+      env: optInEnv,
       fetchImpl,
       logger: testLogger,
     });
@@ -152,6 +175,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.6", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.6" } }], []),
       logger: testLogger,
     });
@@ -165,6 +189,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "9.9.9", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.6" } }], []),
       logger: testLogger,
     });
@@ -179,6 +204,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch(
         [{ throwError: new Error("network down") }],
         [],
@@ -204,6 +230,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ ok: false, status: 429, body: {} }], []),
       logger: testLogger,
     });
@@ -217,6 +244,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { unexpected: true } }], []),
       logger: testLogger,
     });
@@ -229,6 +257,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "totally-not-semver", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.6" } }], []),
       logger: testLogger,
     });
@@ -243,6 +272,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch(
         [{ body: { version: "0.0.6" } }, { body: { version: "0.0.7" } }],
         calls,
@@ -262,6 +292,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch(
         [{ body: { version: "0.0.6" } }, { body: { version: "0.0.7" } }],
         calls,
@@ -281,6 +312,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.6" } }], calls),
       logger: testLogger,
     });
@@ -301,6 +333,7 @@ describe("createAppVersionService", () => {
       installKind: "npm",
       cacheTtlMs: 100,
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch(
         [
           { body: { version: "0.0.6" } },
@@ -325,6 +358,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.6-alpha.1" } }], []),
       logger: testLogger,
     });
@@ -338,6 +372,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.5-alpha.1" } }], []),
       logger: testLogger,
     });
@@ -351,6 +386,7 @@ describe("createAppVersionService", () => {
       sourceCommit: null,
       installKind: "npm",
       config: { appVersion: "0.0.5", isDevelopment: false },
+      env: optInEnv,
       fetchImpl: createStubFetch([{ body: { version: "0.0.5+build.1" } }], []),
       logger: testLogger,
     });
